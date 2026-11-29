@@ -288,7 +288,21 @@ async fn build_pipeline_plan(
         format!("{}.pipeline-{pipeline_index}", config.delivery_id)
     };
     let durable = config.durable_storage.build(&durable_id)?;
-    let metrics_registry = Arc::new(MetricsRegistry::new());
+    let metrics_registry = Arc::new(match composition.metrics_observer() {
+        Some(observer) => MetricsRegistry::with_observer(
+            transferia_delivery_contracts::metrics::observation::ObservationHandle::new(
+                observer,
+                transferia_delivery_contracts::metrics::observation::ObservationContext {
+                    delivery_id: Arc::from(config.delivery_id.as_str()),
+                    pipeline_index,
+                    worker_index: 0,
+                    partition_id: None,
+                    attempt: 0,
+                },
+            ),
+        ),
+        None => MetricsRegistry::new(),
+    });
     let catalog = composition.build_registry(&metrics_registry)?;
     // Static transform contracts need no connector construction or discovery.
     let middlewares = crate::middleware::build_middlewares(&catalog, &config.middlewares)?;

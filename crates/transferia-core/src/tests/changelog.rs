@@ -787,3 +787,46 @@ async fn collapses_repeated_primary_keys_before_any_sink_side_effect() {
         2
     );
 }
+
+#[tokio::test]
+async fn optional_logical_provenance_deduplicates_expansion_not_distinct_events() {
+    for (current, old, physical, logical) in [
+        (vec![2], vec![Some(1)], 2, 1),
+        (vec![1, 1], vec![Some(1), Some(1)], 1, 1),
+        (vec![1, 2], vec![Some(1), Some(2)], 2, 2),
+        (vec![2, 3], vec![Some(1), Some(2)], 3, 1),
+    ] {
+        let operations = vec![Some("u"); current.len()];
+        let (discovery, batch) = old_key_batch(current, old, operations).await;
+        let ProjectedSinkBatch::Changelog(changelog) =
+            project_sink_batch(&discovery, &batch).unwrap()
+        else {
+            panic!("expected changelog")
+        };
+        let ordinary = changelog.collapsed_runs().unwrap();
+        assert!(ordinary
+            .iter()
+            .all(|run| run.logical_event_positions().is_none()));
+        let observed = changelog.collapsed_runs_with_provenance().unwrap();
+        assert_eq!(
+            observed
+                .iter()
+                .map(|run| run.batch.num_rows())
+                .sum::<usize>(),
+            physical
+        );
+        assert_eq!(
+            ordinary
+                .iter()
+                .map(|run| run.batch.num_rows())
+                .sum::<usize>(),
+            physical,
+            "metrics must not change the data projection"
+        );
+        let positions = observed
+            .iter()
+            .flat_map(|run| run.logical_event_positions().unwrap().iter().copied())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(positions.len(), logical);
+    }
+}

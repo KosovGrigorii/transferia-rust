@@ -8,6 +8,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::durable::DurableStorage;
+use crate::metrics::observation::{ObservationError, Outcome, SinkWriteBoundary};
 use crate::metrics::SinkCounters;
 use crate::serializer::JsonBatchEncoder;
 use transferia_core::delivery::DeliveryDiscovery;
@@ -15,7 +16,7 @@ use transferia_core::failure::DataPlaneFailure;
 use transferia_core::memory::MemoryReservation;
 use transferia_core::sink::{Delivery, DeliveryId, Sink, SinkEvent, SinkIo};
 use transferia_core::{project_sink_batch, ProjectedSinkBatch};
-use transferia_delivery_contracts::delivery_tracker::DeliveryTracker;
+use transferia_delivery_contracts::delivery_tracker::{DeliveryTracker, UploadCompletion};
 
 use super::config::{PartitionPathChange, S3SinkConfig};
 use super::journal::{EpochJournal, OpenDisposition};
@@ -74,6 +75,7 @@ struct RoutedRow {
 }
 
 struct PendingDelivery {
+    identities: Vec<(Option<Arc<str>>, Arc<str>)>,
     delivery_id: DeliveryId,
     rows: Vec<RoutedRow>,
     encoders: Vec<JsonBatchEncoder>,
@@ -219,6 +221,7 @@ impl S3Sink {
         delivery: Delivery,
         memory: &transferia_core::memory::PipelineMemory,
     ) -> anyhow::Result<PendingDelivery> {
+        let observation = self.counters.observer().track_write(&delivery, SinkWriteBoundary::Uploaded);
         anyhow::ensure!(
             self.keep_system_columns == self.discovery.keep_system_columns,
             "S3 sink projection does not match delivery discovery"
@@ -274,13 +277,23 @@ impl S3Sink {
             }
         }
         self.progress
-            .accept(delivery_id, pending_rows, delivery.meta.source_messages)?;
+            .accept(delivery_id, pending_rows, delivery.meta.source_messages, observation)?;
+        let identities = if self.counters.observer().is_enabled() {
+            delivery
+                .outputs
+                .iter()
+                .map(|output| (output.namespace.clone(), output.table.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let input_reservations = delivery
             .outputs
             .into_iter()
             .map(|output| output.memory)
             .collect();
         Ok(PendingDelivery {
+            identities,
             delivery_id,
             rows,
             encoders,
@@ -316,6 +329,7 @@ impl S3Sink {
             self.accept_message_group(
                 &pending.rows[start..end],
                 &pending.encoders,
+                &pending.identities,
                 pending.delivery_id,
                 memory,
             )
@@ -326,13 +340,18 @@ impl S3Sink {
             .then(|| self.next_epoch_id.saturating_sub(1));
         }
         self.update_buffer_gauges();
-        Ok(pending.next_row == pending.rows.len())
+        let done = pending.next_row == pending.rows.len();
+        if done && self.progress.buffered(pending.delivery_id).is_err() {
+            self.counters.observer().report_error(ObservationError::InvalidMeasurement);
+        }
+        Ok(done)
     }
 
     async fn accept_message_group(
         &mut self,
         rows: &[RoutedRow],
         encoders: &[JsonBatchEncoder],
+        identities: &[(Option<Arc<str>>, Arc<str>)],
         delivery_id: DeliveryId,
         memory: &transferia_core::memory::PipelineMemory,
     ) -> Result<(), DataPlaneFailure> {
@@ -401,6 +420,15 @@ impl S3Sink {
             encoders[row.output_index]
                 .write_row(row.row_index, &mut buffer.payload)
                 .map_err(DataPlaneFailure::fatal)?;
+            if let Some((namespace, table)) = identities.get(row.output_index) {
+                self.counters.observer().record(
+                    crate::metrics::observation::Observation::SinkRowsAccepted {
+                        namespace: namespace.as_deref(),
+                        table,
+                        rows: 1,
+                    },
+                );
+            }
             let row_bytes = buffer.payload.len().saturating_sub(before);
             serialized_bytes = serialized_bytes.saturating_add(row_bytes);
             retained_bytes =
@@ -512,7 +540,7 @@ impl S3Sink {
                                 "S3 replayed buffered byte counter underflow"
                             ))
                         })?;
-                    self.complete_durable_object(&object)?;
+                    self.complete_durable_object(&object, UploadCompletion::Replayed)?;
                 }
             }
         }
@@ -563,11 +591,11 @@ impl S3Sink {
                 DataPlaneFailure::fatal(anyhow::anyhow!("S3 buffered byte counter underflow"))
             })?;
 
-        self.complete_durable_object(&active.object)?;
+        self.complete_durable_object(&active.object, UploadCompletion::Actual)?;
         Ok(())
     }
 
-    fn complete_durable_object(&mut self, object: &ClosedObject) -> Result<(), DataPlaneFailure> {
+    fn complete_durable_object(&mut self, object: &ClosedObject, completion: UploadCompletion) -> Result<(), DataPlaneFailure> {
         let epoch_complete = {
             let epoch = self
                 .closed_epochs
@@ -584,6 +612,13 @@ impl S3Sink {
             epoch.remaining_objects == 0
         };
         if epoch_complete {
+            // Observation only: actual upload coverage completes before journal
+            // persistence. The existing durable/source-ack barrier remains below.
+            for &(delivery_id, rows) in &self.closed_epochs[&object.epoch_id].delivery_rows {
+                if self.progress.uploaded(delivery_id, rows, completion).is_err() {
+                    self.counters.observer().report_error(ObservationError::InvalidMeasurement);
+                }
+            }
             // Actual upload completion is finalized asynchronously in the actor loop. Replayed
             // CLOSED epochs may finalize synchronously because the journal already proves the
             // entire object set durable.
@@ -689,6 +724,7 @@ impl S3Sink {
         let mut pending_delivery: Option<PendingDelivery> = None;
         let mut groups_since_yield = 0_usize;
         let mut backpressure_started: Option<std::time::Instant> = None;
+        let cancellation = io.cancellation.clone();
         let result: anyhow::Result<()> = async {
             loop {
                 self.emit_committed(&io.events).await?;
@@ -788,6 +824,9 @@ impl S3Sink {
                                     .prepare_delivery(delivery, &io.memory)
                                     .map_err(DataPlaneFailure::fatal)?;
                                 if prepared.rows.is_empty() {
+                                    if self.progress.buffered(prepared.delivery_id).is_err() {
+                                        self.counters.observer().report_error(ObservationError::InvalidMeasurement);
+                                    }
                                     drop(prepared);
                                 } else {
                                     pending_delivery = Some(prepared);
@@ -806,6 +845,13 @@ impl S3Sink {
             self.counters.add_backpressure(started.elapsed());
         }
         cancel_and_drain_uploads(&mut uploads, &upload_cancellation).await;
+        if result.is_err() || cancellation.is_cancelled() {
+            self.progress.abandon_observations(if cancellation.is_cancelled() {
+                Outcome::Cancelled
+            } else {
+                Outcome::Failed
+            });
+        }
         self.in_flight_objects = 0;
         self.reset_gauges();
         result

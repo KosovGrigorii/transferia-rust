@@ -15,6 +15,7 @@ transferia-core = { path = "../transferia-core" }
 transferia-delivery-contracts = { path = "../transferia-delivery-contracts" }
 
 [dev-dependencies]
+async-trait.workspace = true
 bytes.workspace = true
 
 [lints]

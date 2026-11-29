@@ -78,7 +78,7 @@ async fn write(
     }));
     deliveries.send(Delivery {
         id: DeliveryId::new(1),
-        meta: DeliveryMeta { source_messages: batch.num_rows() as u64 },
+        meta: DeliveryMeta { source_messages: batch.num_rows() as u64, timing: None },
         outputs: vec![SinkBatch {
             table: Arc::clone(&discovery.datasets[0].name),
             is_dlq: false,

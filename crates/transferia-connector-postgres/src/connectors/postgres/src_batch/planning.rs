@@ -64,6 +64,21 @@ pub struct PreparedTable {
 }
 
 impl PreparedTable {
+    pub(crate) fn observe_snapshot_estimate(
+        &self,
+        observer: &crate::metrics::observation::ObservationHandle,
+    ) {
+        if let Some(rows) = self.decision.facts().estimated_rows() {
+            observer.record(crate::metrics::observation::Observation::SnapshotEstimate {
+                table: &self.physical_identity.table,
+                namespace: Some(&self.physical_identity.schema),
+                estimate: crate::metrics::observation::RowEstimate::Estimated(
+                    rows / f64::from(self.decision.lanes()),
+                ),
+            });
+        }
+    }
+
     pub fn decision(&self) -> &Decision { &self.decision }
     pub fn chunks(&self) -> &[Chunk] { &self.chunks }
     pub fn physical_identity(&self) -> &PhysicalIdentity { &self.physical_identity }

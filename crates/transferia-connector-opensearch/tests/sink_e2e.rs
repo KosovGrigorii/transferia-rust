@@ -240,7 +240,7 @@ async fn opensearch_sink_commits_strict_bulk_rejects_duplicates_and_preserves_ro
         .send(Delivery {
             id: DeliveryId::new(1),
             outputs: vec![sink_batch(&memory, vec![1, 2], vec!["one", "two"])?],
-            meta: DeliveryMeta { source_messages: 1 },
+            meta: DeliveryMeta { source_messages: 1, timing: None },
         })
         .await?;
     assert_eq!(
@@ -255,7 +255,7 @@ async fn opensearch_sink_commits_strict_bulk_rejects_duplicates_and_preserves_ro
                 vec![1, 1],
                 vec!["must-not-overwrite", "must-not-overwrite-either"],
             )?],
-            meta: DeliveryMeta { source_messages: 1 },
+            meta: DeliveryMeta { source_messages: 1, timing: None },
         })
         .await?;
     drop(delivery_tx);
@@ -355,7 +355,7 @@ async fn opensearch_sink_commits_strict_bulk_rejects_duplicates_and_preserves_ro
         .send(Delivery {
             id: DeliveryId::new(1),
             outputs: vec![envelope_batch(&memory)?],
-            meta: DeliveryMeta { source_messages: 1 },
+            meta: DeliveryMeta { source_messages: 1, timing: None },
         })
         .await?;
     assert_eq!(

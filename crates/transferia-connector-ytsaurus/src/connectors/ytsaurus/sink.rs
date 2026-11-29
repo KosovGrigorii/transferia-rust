@@ -1179,15 +1179,21 @@ impl YTsaurusSink {
         if let Some(writer) = self.dynamic_writer.as_ref() {
             return self.write_dynamic_batches(writer, table, batches).await;
         }
+        let final_path = self.config.path_for_dataset(table)?;
         let destination_path = if self.unique_sorted(table)? {
             self.staging_path(table)?
         } else {
-            self.config.path_for_dataset(table)?
+            final_path.clone()
         };
         let concurrency = self.config.write_concurrency.min(batches.len());
         if concurrency <= 1 {
             let payload = encode_arrow_batches(&batches)?;
-            return self
+            let rows = self
+                .counters
+                .observer()
+                .is_enabled()
+                .then(|| batches.iter().map(|batch| batch.num_rows() as u64).sum());
+            let result = self
                 .client
                 .write_table(
                     &destination_path,
@@ -1198,6 +1204,12 @@ impl YTsaurusSink {
                     &self.writer_spec,
                 )
                 .await;
+            if result.is_ok() {
+                if let Some(rows) = rows {
+                    observe_static_rows_accepted(self.counters.observer(), &final_path, rows);
+                }
+            }
+            return result;
         }
 
         let shard_size = batches.len().div_ceil(concurrency);
@@ -1220,9 +1232,11 @@ impl YTsaurusSink {
                 let table_writer = self.config.table_writer.clone();
                 let writer_spec = Arc::clone(&self.writer_spec);
                 let row_buffer_bytes = self.config.write_row_buffer_bytes;
+                let observer = self.counters.observer().clone();
+                let accepted_path = final_path.as_str();
                 async move {
                     let payload = encode_arrow_batches(&shard)?;
-                    client
+                    let result = client
                         .write_table_fragment(
                             cookie,
                             "arrow",
@@ -1231,7 +1245,15 @@ impl YTsaurusSink {
                             &table_writer,
                             &writer_spec,
                         )
-                        .await
+                        .await;
+                    if result.is_ok() && observer.is_enabled() {
+                        observe_static_rows_accepted(
+                            &observer,
+                            accepted_path,
+                            shard.iter().map(|batch| batch.num_rows() as u64).sum(),
+                        );
+                    }
+                    result
                 }
             })
             .buffered(concurrency)
@@ -1268,6 +1290,7 @@ impl YTsaurusSink {
                 let writer = Arc::clone(writer);
                 let path = destination_path.clone();
                 let require_sync_replica = config.require_sync_replica;
+                let observer = self.counters.observer().clone();
                 async move {
                     let row_count = batch.num_rows();
                     let encoded = tokio::task::spawn_blocking(move || encode_wire_batch(&batch))
@@ -1284,7 +1307,9 @@ impl YTsaurusSink {
                             require_sync_replica,
                             NativeRowModification::Write,
                         )
-                        .await
+                        .await?;
+                    observe_static_rows_accepted(&observer, &path, row_count as u64);
+                    Ok::<(), anyhow::Error>(())
                 }
             })
             .buffer_unordered(concurrency.max(1))
@@ -1327,11 +1352,16 @@ impl YTsaurusSink {
                     modification,
                 )
                 .await?;
+            observe_static_rows_accepted(self.counters.observer(), &path, length as u64);
         }
         Ok(())
     }
 
     async fn write_deliveries(&self, deliveries: &[Delivery]) -> anyhow::Result<()> {
+        let observation = self
+            .counters
+            .observer()
+            .write_deliveries(deliveries);
         for delivery in deliveries {
             for batch in &delivery.outputs {
                 self.limits
@@ -1410,6 +1440,7 @@ impl YTsaurusSink {
             self.counters.add_bytes(bytes);
             self.counters.add_flush();
         }
+        observation.finish(crate::metrics::observation::Outcome::Succeeded);
         Ok(())
     }
 
@@ -1464,6 +1495,20 @@ impl YTsaurusSink {
         self.counters.set_buffered_bytes(0);
         Ok(())
     }
+}
+
+/// Accepted rows belong to the final provider destination, even when the
+/// current write uses a unique-sort staging table awaiting finalization.
+pub(super) fn observe_static_rows_accepted(
+    observer: &crate::metrics::observation::ObservationHandle,
+    final_path: &str,
+    rows: u64,
+) {
+    observer.record(crate::metrics::observation::Observation::SinkRowsAccepted {
+        table: final_path,
+        namespace: None,
+        rows,
+    });
 }
 
 pub(super) const fn dynamic_row_modification(

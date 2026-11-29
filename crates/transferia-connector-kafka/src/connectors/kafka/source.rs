@@ -107,6 +107,17 @@ impl KafkaSource {
         }
         self.counters
             .add_records(u64::try_from(messages.len()).unwrap_or(u64::MAX));
+        if self.counters.observer().is_enabled() {
+            self.counters.observer().record(
+                crate::metrics::observation::Observation::SourceBytes {
+                    kind: crate::metrics::observation::SourceByteKind::MessageValue,
+                    bytes: messages
+                        .iter()
+                        .map(|message| message.value.len() as u64)
+                        .sum(),
+                },
+            );
+        }
         // librdkafka exposes payloads after Kafka batch decompression. Do not
         // misreport those decoded payload bytes as raw network throughput.
         self.counters

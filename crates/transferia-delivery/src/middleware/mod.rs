@@ -92,6 +92,11 @@ struct ScopedMiddleware {
 
 #[async_trait::async_trait]
 impl Middleware for ScopedMiddleware {
+    fn observation_kind(
+        &self,
+    ) -> transferia_delivery_contracts::metrics::observation::MiddlewareKind {
+        self.action.observation_kind()
+    }
     fn requires_preview_identity_validation(&self) -> bool {
         self.action.requires_preview_identity_validation()
     }

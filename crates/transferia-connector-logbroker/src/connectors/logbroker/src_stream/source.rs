@@ -37,6 +37,7 @@ const MAX_DECOMPRESSED_BATCH_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Debug)]
 pub(super) struct YdbTopicCommitMarker {
     pub(super) partitions: Vec<PartitionCommitMarker>,
+    pub(super) payload_bytes: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -75,6 +76,7 @@ pub(super) struct YdbTopicSource {
     counters: Arc<SourceCounters>,
     pending_credit: i64,
     uncommitted_batches: usize,
+    pending_payload_bytes: Option<u64>,
 }
 
 impl YdbTopicSource {
@@ -106,6 +108,7 @@ impl YdbTopicSource {
                 )
             })??
             .into_inner();
+        let pending_payload_bytes = counters.observer().is_enabled().then_some(0);
         let mut source = Self {
             outgoing,
             incoming,
@@ -126,6 +129,7 @@ impl YdbTopicSource {
             counters,
             pending_credit: 0,
             uncommitted_batches: 0,
+            pending_payload_bytes,
         };
         source.await_init(timeout).await?;
         source
@@ -134,6 +138,7 @@ impl YdbTopicSource {
                     .map_err(|_| anyhow!("logbroker.read_buffer_bytes exceeds i64"))?,
             }))
             .await?;
+        source.observe_memory();
         Ok(source)
     }
 
@@ -578,11 +583,22 @@ impl YdbTopicSource {
         }
         let mut batches = topic_batches
             .into_values()
-            .map(|(messages, partitions)| SourceBatch::Raw {
-                messages,
-                commit_marker: (!partitions.is_empty())
-                    .then(|| CommitMarker::new(YdbTopicCommitMarker { partitions })),
-                memory: vec![reservation.clone()],
+            .map(|(messages, partitions)| {
+                let payload_bytes = if self.counters.observer().is_enabled() {
+                    let bytes = messages.iter().try_fold(0_u64, |total, message| {
+                        total.checked_add(u64::try_from(message.value.len()).ok()?)
+                    });
+                    self.update_payload_bytes(bytes, false);
+                    bytes
+                } else {
+                    None
+                };
+                SourceBatch::Raw {
+                    messages,
+                    commit_marker: (!partitions.is_empty())
+                        .then(|| CommitMarker::new(YdbTopicCommitMarker { partitions, payload_bytes })),
+                    memory: vec![reservation.clone()],
+                }
             })
             .collect::<VecDeque<_>>();
         let committed_batches = batches
@@ -607,6 +623,7 @@ impl YdbTopicSource {
             ))
         })?;
         self.buffered_batches.extend(batches);
+        self.observe_memory();
         Ok(SessionEvent::Batch(first))
     }
 
@@ -629,6 +646,27 @@ impl YdbTopicSource {
             bytes_size: credit,
         }))
         .await
+    }
+
+    fn update_payload_bytes(&mut self, bytes: Option<u64>, committed: bool) {
+        let Some(previous) = self.pending_payload_bytes else {
+            return;
+        };
+        self.pending_payload_bytes = bytes.and_then(|bytes| {
+            if committed { previous.checked_sub(bytes) } else { previous.checked_add(bytes) }
+        });
+        if self.pending_payload_bytes.is_none() {
+            self.counters.observer().report_error(crate::metrics::observation::ObservationError::InvalidMeasurement);
+        }
+    }
+
+    fn observe_memory(&self) {
+        if self.counters.observer().is_enabled() {
+            self.counters.observer().record(crate::metrics::observation::Observation::SourceMemory {
+                kind: crate::metrics::observation::SourceMemoryKind::UnacknowledgedMessageValues,
+                bytes: self.pending_payload_bytes,
+            });
+        }
     }
 }
 
@@ -908,6 +946,7 @@ impl Source for YdbTopicSource {
         &mut self,
     ) -> BoxFuture<'_, transferia_core::failure::DataPlaneResult<SourceBatch>> {
         Box::pin(async move {
+            self.observe_memory();
             let result: anyhow::Result<SourceBatch> = async {
                 if let Some(batch) = self.buffered_batches.pop_front() {
                     return Ok(batch);
@@ -917,12 +956,27 @@ impl Source for YdbTopicSource {
                     match self.receive_event().await? {
                         SessionEvent::Batch(batch) => return Ok(batch),
                         SessionEvent::CommitAck | SessionEvent::Continue => {
+                            self.observe_memory();
                             self.replenish_credit().await?;
                         }
                     }
                 }
             }
             .await;
+            if self.counters.observer().is_enabled() {
+                if let Ok(SourceBatch::Raw { messages, .. }) = &result {
+                    self.counters.observer().record(
+                        crate::metrics::observation::Observation::SourceBytes {
+                            kind: crate::metrics::observation::SourceByteKind::MessageValue,
+                            bytes: messages
+                                .iter()
+                                .map(|message| message.value.len() as u64)
+                                .sum(),
+                        },
+                    );
+                }
+                self.observe_memory();
+            }
             result.map_err(DataPlaneFailure::retryable_or_passthrough)
         })
     }
@@ -961,6 +1015,13 @@ impl Source for YdbTopicSource {
                 Ok(())
             }
             .await;
+            if result.is_ok() && self.counters.observer().is_enabled() {
+                let bytes = markers.iter().try_fold(0_u64, |total, marker| {
+                    total.checked_add(marker.value::<YdbTopicCommitMarker>().ok()?.payload_bytes?)
+                });
+                self.update_payload_bytes(bytes, true);
+                self.observe_memory();
+            }
             result.map_err(DataPlaneFailure::retryable_or_passthrough)
         })
     }
@@ -1030,6 +1091,10 @@ pub(super) fn build_commit_request(
     commit_offsets.sort_unstable_by_key(|commit| commit.partition_session_id);
     Ok((commit_offsets, targets))
 }
+
+#[cfg(test)]
+#[path = "tests/source.rs"]
+mod observation_tests;
 
 pub(super) fn init_message(config: &LogbrokerSourceConfig, reader_lane: i64) -> FromClient {
     FromClient {

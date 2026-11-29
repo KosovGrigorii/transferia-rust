@@ -29,6 +29,7 @@ use crate::connectors::postgres::temporal::{
     parse_date, parse_timestamp, postgres_date_to_unix_days, postgres_timestamp_to_unix_micros,
 };
 use crate::metrics::SourceCounters;
+use transferia_connector_support::external_request::observe_external_request;
 use transferia_core::data::message::SourceBatch;
 use transferia_core::data::schema::DatasetSchema;
 use transferia_core::data::schema::{
@@ -38,7 +39,6 @@ use transferia_core::data::system_columns::{SystemColumn, SystemColumnKind, Syst
 use transferia_core::data::table_data::TableData;
 use transferia_core::failure::DataPlaneFailure;
 use transferia_core::source::{CommitMarker, Source};
-use transferia_connector_support::external_request::observe_external_request;
 
 pub struct PostgresSource {
     client: OwnedConnection,
@@ -115,11 +115,30 @@ impl PostgresSource {
         changelog_snapshot: bool,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(batch_rows > 0, "PostgreSQL batch_rows must be positive");
-        let lease = queue.open_lane(usize::try_from(lane_index)?).map_err(DataPlaneFailure::fatal)?;
-        observe_external_request("postgres", "import_snapshot_reader", exported_snapshot.import(&client)).await?;
-        exported_snapshot.verify_relation(&discovered.config.schema, &discovered.config.name, discovered.relation_oid).map_err(DataPlaneFailure::fatal)?;
-        let current = observe_external_request("postgres", "validate_snapshot_schema", discover_table(&client, discovered.config.clone(), unsupported_types))
-            .await.map_err(|error| sanitized_request_failure("validate_snapshot_schema", error, false))?;
+        let lease = queue
+            .open_lane(usize::try_from(lane_index)?)
+            .map_err(DataPlaneFailure::fatal)?;
+        prepared.observe_snapshot_estimate(counters.observer());
+        observe_external_request(
+            "postgres",
+            "import_snapshot_reader",
+            exported_snapshot.import(&client),
+        )
+        .await?;
+        exported_snapshot
+            .verify_relation(
+                &discovered.config.schema,
+                &discovered.config.name,
+                discovered.relation_oid,
+            )
+            .map_err(DataPlaneFailure::fatal)?;
+        let current = observe_external_request(
+            "postgres",
+            "validate_snapshot_schema",
+            discover_table(&client, discovered.config.clone(), unsupported_types),
+        )
+        .await
+        .map_err(|error| sanitized_request_failure("validate_snapshot_schema", error, false))?;
         if !discovered_schema_matches(&current.schema, &discovered.schema)
             || current.type_oids != discovered.type_oids
             || current.replica_identity_full != discovered.replica_identity_full
@@ -260,7 +279,31 @@ impl Source for PostgresSource {
         markers: &'a [CommitMarker],
     ) -> BoxFuture<'a, transferia_core::failure::DataPlaneResult<()>> {
         let span = self.span.clone();
-        Box::pin(async move { self.lease.acknowledge(markers).map_err(DataPlaneFailure::fatal) }.instrument(span))
+        Box::pin(
+            async move {
+                let before = if self.counters.observer().is_enabled() {
+                    self.lease.acknowledged_offset().ok()
+                } else {
+                    None
+                };
+                self.lease
+                    .acknowledge(markers)
+                    .map_err(DataPlaneFailure::fatal)?;
+                if let Some(before) = before {
+                    if let Ok(after) = self.lease.acknowledged_offset() {
+                        self.counters.observer().record(
+                            crate::metrics::observation::Observation::SnapshotRowsCompleted {
+                                table: &self.table.name,
+                                namespace: Some(&self.table.schema),
+                                rows: after.saturating_sub(before) as u64,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }
+            .instrument(span),
+        )
     }
 
     fn shutdown(&mut self) -> BoxFuture<'_, transferia_core::failure::DataPlaneResult<()>> {
@@ -336,11 +379,37 @@ impl PostgresSource {
                 database: &self.database, schema: &self.table.schema, table: &self.table.name,
                 lsn: self.snapshot_lsn, transaction_id: self.snapshot_transaction_id,
                 timestamp_ns: self.snapshot_timestamp_ns,
-            }, self.replica_identity_full, self.changelog_snapshot,
-        ).map_err(DataPlaneFailure::fatal)?;
-        let active = self.active.as_mut().ok_or_else(|| DataPlaneFailure::fatal(anyhow::anyhow!("snapshot task disappeared before publication")))?;
-        let total_bytes = active.bytes.checked_add(bytes).ok_or_else(|| DataPlaneFailure::fatal(anyhow::anyhow!("snapshot payload byte count overflow")))?;
-        let (offset, marker) = self.lease.emit_rows(&active.task, self.offset, source_rows).map_err(DataPlaneFailure::fatal)?;
+            },
+            self.replica_identity_full,
+            self.changelog_snapshot,
+        )
+        .map_err(DataPlaneFailure::fatal)?;
+        self.counters
+            .observer()
+            .record(crate::metrics::observation::Observation::SourceBytes {
+                kind: crate::metrics::observation::SourceByteKind::TransportPayload,
+                bytes,
+            });
+        self.counters
+            .observer()
+            .record(crate::metrics::observation::Observation::SourceItems {
+                counts: crate::metrics::observation::ItemCounts {
+                    rows: source_rows,
+                    dataset_admissions: 0,
+                },
+            });
+        let active = self.active.as_mut().ok_or_else(|| {
+            DataPlaneFailure::fatal(anyhow::anyhow!(
+                "snapshot task disappeared before publication"
+            ))
+        })?;
+        let total_bytes = active.bytes.checked_add(bytes).ok_or_else(|| {
+            DataPlaneFailure::fatal(anyhow::anyhow!("snapshot payload byte count overflow"))
+        })?;
+        let (offset, marker) = self
+            .lease
+            .emit_rows(&active.task, self.offset, source_rows)
+            .map_err(DataPlaneFailure::fatal)?;
         active.bytes = total_bytes;
         self.offset = offset;
         self.counters.add_records(source_rows);

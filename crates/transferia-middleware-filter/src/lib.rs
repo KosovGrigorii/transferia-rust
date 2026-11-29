@@ -50,6 +50,11 @@ impl FilterMiddleware {
 
 #[async_trait]
 impl Middleware for FilterMiddleware {
+    fn observation_kind(
+        &self,
+    ) -> transferia_delivery_contracts::metrics::observation::MiddlewareKind {
+        transferia_delivery_contracts::metrics::observation::MiddlewareKind::Filter
+    }
     async fn output_schema(&self, schema: &DatasetSchema) -> anyhow::Result<DatasetSchema> {
         let column = schema
             .columns

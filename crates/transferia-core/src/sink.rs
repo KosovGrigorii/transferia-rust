@@ -1,4 +1,6 @@
 use alloc::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use arrow::record_batch::RecordBatch;
 use futures_util::future::BoxFuture;
@@ -29,9 +31,100 @@ impl DeliveryId {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct DeliveryMeta {
     pub source_messages: u64,
+    /// Optional observation state, shared with the source commit ledger. Never
+    /// controls delivery, memory admission, durability or acknowledgement.
+    pub timing: Option<Arc<DeliveryTiming>>,
+}
+
+/// Durations from actual pipeline milestones. No parser or reservation time is
+/// included. The synchronous origin follows the individual logical write, not
+/// ordered acknowledgement of an earlier delivery.
+#[derive(Clone, Copy, Debug)]
+pub struct PushElapsed {
+    pub buffered: Duration,
+    pub synchronous: Duration,
+}
+
+#[derive(Debug, Default)]
+struct TimingStages {
+    middleware_elapsed: Duration,
+    dispatched_at: Option<Instant>,
+    write_finished_at: Option<Instant>,
+}
+
+/// One optional in-process cell per source delivery. Invalid, duplicated or
+/// poisoned measurements become unavailable; callers report diagnostics only.
+#[derive(Debug)]
+pub struct DeliveryTiming(Mutex<Option<TimingStages>>);
+
+impl Default for DeliveryTiming {
+    fn default() -> Self {
+        Self(Mutex::new(Some(TimingStages::default())))
+    }
+}
+
+impl DeliveryTiming {
+    fn update(&self, change: impl FnOnce(&mut TimingStages) -> Option<()>) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return false;
+        };
+        if state.as_mut().and_then(change).is_some() {
+            return true;
+        }
+        *state = None;
+        false
+    }
+
+    /// Called after actual middleware execution, before dispatch. Returns false
+    /// on an invalid measurement, without affecting application work.
+    pub fn add_middleware(&self, elapsed: Duration) -> bool {
+        self.update(|state| {
+            if state.dispatched_at.is_some() {
+                return None;
+            }
+            state.middleware_elapsed = state.middleware_elapsed.checked_add(elapsed)?;
+            Some(())
+        })
+    }
+
+    /// Publish only after obtaining the downstream permit, immediately before
+    /// sending it, without an intervening await.
+    pub fn dispatch(&self, at: Instant) -> bool {
+        self.update(|state| {
+            if state.dispatched_at.is_some() || state.write_finished_at.is_some() {
+                return None;
+            }
+            state.dispatched_at = Some(at);
+            Some(())
+        })
+    }
+
+    /// Exactly one completion owner calls this at logical write completion.
+    pub fn finish_write(&self, at: Instant) -> bool {
+        self.update(|state| {
+            at.checked_duration_since(state.dispatched_at?)?;
+            if state.write_finished_at.is_some() {
+                return None;
+            }
+            state.write_finished_at = Some(at);
+            Some(())
+        })
+    }
+
+    #[must_use]
+    pub fn elapsed(&self, now: Instant) -> Option<PushElapsed> {
+        let state = self.0.lock().ok()?;
+        let state = state.as_ref()?;
+        Some(PushElapsed {
+            buffered: state.middleware_elapsed.checked_add(
+                now.checked_duration_since(state.dispatched_at?)?,
+            )?,
+            synchronous: now.checked_duration_since(state.write_finished_at?)?,
+        })
+    }
 }
 
 /// Sink input DTO. A receiver must validate the carried schema, Arrow payload

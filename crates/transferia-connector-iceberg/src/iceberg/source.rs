@@ -286,6 +286,14 @@ async fn source_batch(
     let rows = batch.num_rows() as u64;
     let lease = memory.reserve_progress_source(bytes).await;
     counters.add_records(rows);
+    counters.observer().record(
+        transferia_delivery_contracts::metrics::observation::Observation::SourceItems {
+            counts: transferia_delivery_contracts::metrics::observation::ItemCounts {
+                rows,
+                dataset_admissions: 0,
+            },
+        },
+    );
     counters.add_network_decoded_bytes(bytes as u64);
     Ok(SourceBatch::Typed {
         tables: vec![TableData::new(

@@ -680,6 +680,10 @@ fn hex_bytes(bytes: &[u8]) -> String {
 
 impl IcebergSink {
     async fn write_deliveries(&self, deliveries: &[Delivery]) -> anyhow::Result<()> {
+        let observation = self
+            .counters
+            .observer()
+            .write_deliveries(deliveries);
         let grouped = (|| -> anyhow::Result<BTreeMap<String, DatasetWrite>> {
             for delivery in deliveries {
                 for batch in &delivery.outputs {
@@ -777,6 +781,7 @@ impl IcebergSink {
             self.counters.add_bytes(bytes as u64);
             self.counters.add_flush();
         }
+        observation.finish(transferia_delivery_contracts::metrics::observation::Outcome::Succeeded);
         Ok(())
     }
 

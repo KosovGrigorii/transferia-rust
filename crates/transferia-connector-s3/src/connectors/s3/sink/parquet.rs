@@ -8,7 +8,8 @@ use parquet::basic::{Compression, GzipLevel, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
 use super::config::{ParquetCompression, ParquetRowGroupConfig, S3SinkConfig};
-use super::upload::{ObjectUploader, S3Uploader, UploadError};
+use super::upload::{ObjectUploader, UploadError};
+use crate::metrics::observation::{Observation, Outcome};
 use crate::metrics::SinkCounters;
 use transferia_core::delivery::DeliveryDiscovery;
 use transferia_core::failure::DataPlaneFailure;
@@ -17,7 +18,7 @@ use transferia_core::{project_sink_batch, ProjectedSinkBatch};
 
 pub(super) struct S3ParquetSink {
     config: S3SinkConfig,
-    uploader: Arc<S3Uploader>,
+    uploader: Arc<dyn ObjectUploader>,
     counters: Arc<SinkCounters>,
     partition_id: i64,
     keep_system_columns: bool,
@@ -28,7 +29,7 @@ pub(super) struct S3ParquetSink {
 impl S3ParquetSink {
     pub(super) const fn new(
         config: S3SinkConfig,
-        uploader: Arc<S3Uploader>,
+        uploader: Arc<dyn ObjectUploader>,
         counters: Arc<SinkCounters>,
         partition_id: i64,
         keep_system_columns: bool,
@@ -45,6 +46,13 @@ impl S3ParquetSink {
     }
 
     async fn write(&self, delivery: Delivery, io: &SinkIo) -> anyhow::Result<()> {
+        let observer = self.counters.observer();
+        let metadata = if observer.is_enabled() {
+            delivery.outputs.iter().filter_map(|output| observer.capture(output)).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let observation = observer.write_metadata(&metadata, delivery.meta.timing.as_deref());
         anyhow::ensure!(
             self.keep_system_columns == self.discovery.keep_system_columns,
             "S3 Parquet projection does not match delivery discovery"
@@ -69,10 +77,10 @@ impl S3ParquetSink {
                 self.config.rotation.max_rows,
                 self.config.rotation.max_bytes.0,
             ) {
-                jobs.push((Arc::clone(&output.table), batch));
+                jobs.push((output.namespace.clone(), Arc::clone(&output.table), batch));
             }
         }
-        let uploads = jobs.into_iter().enumerate().map(|(index, (table, batch))| {
+        let uploads = jobs.into_iter().enumerate().map(|(index, (namespace, table, batch))| {
             let output_rows = batch.num_rows() as u64;
             let key = object_key(
                 &self.config.path_prefix,
@@ -91,6 +99,9 @@ impl S3ParquetSink {
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("Parquet encoder task failed: {error}"))??;
+                observer.record(Observation::SinkRowsAccepted {
+                    namespace: namespace.as_deref(), table: &table, rows: output_rows,
+                });
                 let bytes = payload.len() as u64;
                 uploader
                     .upload(&key, Bytes::from(payload), &cancellation)
@@ -111,6 +122,7 @@ impl S3ParquetSink {
         self.counters.add_bytes(bytes);
         self.counters.add_flush();
         self.counters.add_source_messages(source_messages);
+        observation.finish(Outcome::Succeeded);
         io.events
             .send(SinkEvent::CommittedThrough(delivery.id))
             .await

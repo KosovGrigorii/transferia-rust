@@ -352,6 +352,7 @@ async fn deliver_to_iceberg(
             id: DeliveryId::new(0),
             outputs,
             meta: DeliveryMeta {
+                timing: None,
                 source_messages: tables
                     .iter()
                     .map(|table| table.batch.num_rows() as u64)

@@ -617,6 +617,14 @@ impl MySqlReplicationSource {
         self.emitted_position = marker.next_position.clone();
         self.emitted_gtids = marker.next_gtids.clone();
         self.counters.add_records(row_count);
+        self.counters
+            .observer()
+            .record(crate::metrics::observation::Observation::SourceItems {
+                counts: crate::metrics::observation::ItemCounts {
+                    rows: row_count,
+                    dataset_admissions: 0,
+                },
+            });
         Ok(SourceBatch::Typed {
             tables,
             source_rows: row_count,
@@ -847,6 +855,14 @@ impl Source for MySqlReplicationSource {
                 let decoded = self.decoder.decode(&event).map_err(|error| {
                     DataPlaneFailure::fatal(replication_safety_violation(error.into()))
                 })?;
+                if matches!(&decoded, DecodedBinlogEvent::Rows(_)) {
+                    self.counters.observer().record(
+                        crate::metrics::observation::Observation::SourceBytes {
+                            kind: crate::metrics::observation::SourceByteKind::TransportPayload,
+                            bytes: u64::from(event.header().event_size()),
+                        },
+                    );
+                }
                 self.counters
                     .add_network_decode_busy(decode_started.elapsed());
                 let table_map_boundary = matches!(

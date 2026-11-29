@@ -55,6 +55,7 @@ struct LaneState {
     attempt: u64,
     active: bool,
     offset: i64,
+    acknowledged_offset: i64,
     next_sequence: u64,
     outstanding: VecDeque<MarkerRecord>,
     active_task: Option<usize>,
@@ -153,6 +154,11 @@ impl SnapshotQueue {
 }
 
 impl LaneLease {
+    pub(super) fn acknowledged_offset(&self) -> anyhow::Result<i64> {
+        let state = self.queue.lock()?;
+        self.check(&state)?;
+        Ok(state.lanes[self.lane].acknowledged_offset)
+    }
     fn check(&self, state: &QueueState) -> anyhow::Result<()> {
         anyhow::ensure!(!self.closed, "snapshot lane attempt is closed");
         let lane = state.lanes.get(self.lane).ok_or_else(|| anyhow::anyhow!("snapshot lane does not exist"))?;
@@ -265,6 +271,7 @@ impl LaneLease {
         }
         let committed = state.lanes[self.lane].outstanding.drain(..markers.len()).collect::<Vec<_>>();
         for record in committed {
+            state.lanes[self.lane].acknowledged_offset = record.offset;
             if record.task_end {
                 state.tasks[record.task].state = TaskState::DurableComplete;
                 state.lanes[self.lane].unfinished.remove(&record.task);

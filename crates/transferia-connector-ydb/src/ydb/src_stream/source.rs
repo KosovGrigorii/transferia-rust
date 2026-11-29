@@ -578,7 +578,18 @@ impl Source for YdbReplicationSource {
                     "YDB replication global Coordination fence was lost during batch decoding"
                 )));
             }
-            blocking_decode_result(joined)
+            let decoded = blocking_decode_result(joined)?;
+            if let SourceBatch::Typed { source_rows, .. } = &decoded {
+                self.counters.observer().record(
+                    crate::metrics::observation::Observation::SourceItems {
+                        counts: crate::metrics::observation::ItemCounts {
+                            rows: *source_rows,
+                            dataset_admissions: 0,
+                        },
+                    },
+                );
+            }
+            Ok(decoded)
         })
     }
 

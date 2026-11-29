@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -5,6 +6,7 @@ use futures_util::SinkExt as _;
 
 use super::{copy_binary, copy_text};
 use crate::connectors::postgres::common::{quote_identifier, PostgresCopyFormat};
+use crate::metrics::observation::{Observation, ObservationError, ObservationHandle};
 use crate::metrics::SinkCounters;
 use transferia_core::delivery::{DeliveryDiscovery, SinkLimits};
 use transferia_core::failure::DataPlaneFailure;
@@ -18,6 +20,46 @@ pub struct PostgresSink {
     limits: Arc<dyn SinkLimits>,
 
     copy_format: PostgresCopyFormat,
+}
+
+/// Provider-processed rows, published only when their owning transaction commits.
+/// COPY confirms its row count. CDC counts the provider's collapsed operations,
+/// including deletes and conflict no-ops, not SQL affected rows.
+struct PendingTableRows<'a> {
+    observer: ObservationHandle,
+    counts: Option<BTreeMap<(Option<&'a str>, &'a str), u128>>,
+}
+
+impl<'a> PendingTableRows<'a> {
+    fn new(observer: &ObservationHandle) -> Self {
+        Self {
+            observer: observer.clone(),
+            counts: observer.is_enabled().then(BTreeMap::new),
+        }
+    }
+
+    fn accepted(&mut self, namespace: Option<&'a str>, table: &'a str, rows: u64) {
+        if let Some(counts) = &mut self.counts {
+            *counts.entry((namespace, table)).or_default() += u128::from(rows);
+        }
+    }
+
+    fn committed(self) {
+        if let Some(counts) = self.counts {
+            for ((namespace, table), rows) in counts {
+                match u64::try_from(rows) {
+                    Ok(rows) => self.observer.record(Observation::SinkRowsAccepted {
+                        table,
+                        namespace,
+                        rows,
+                    }),
+                    Err(_) => self
+                        .observer
+                        .report_error(ObservationError::InvalidMeasurement),
+                }
+            }
+        }
+    }
 }
 
 impl PostgresSink {
@@ -38,6 +80,8 @@ impl PostgresSink {
     }
 
     async fn write_delivery(&mut self, delivery: &Delivery) -> anyhow::Result<()> {
+        let observation = self.counters.observer().write_deliveries([delivery]);
+        let mut table_rows = PendingTableRows::new(self.counters.observer());
         for batch in &delivery.outputs {
             self.limits
                 .validate_batch(&self.discovery, batch)
@@ -56,8 +100,16 @@ impl PostgresSink {
         let tables = delivery.outputs.iter().map(|batch| batch.table.as_ref())
             .collect::<std::collections::BTreeSet<_>>();
         for table in tables {
-            let dataset = self.discovery.datasets.iter().find(|dataset| dataset.name.as_ref() == table)
-                .ok_or_else(|| DataPlaneFailure::fatal(anyhow::anyhow!("PostgreSQL delivery contains undiscovered table '{table}'")))?;
+            let dataset = self
+                .discovery
+                .datasets
+                .iter()
+                .find(|dataset| dataset.name.as_ref() == table)
+                .ok_or_else(|| {
+                    DataPlaneFailure::fatal(anyhow::anyhow!(
+                        "PostgreSQL delivery contains undiscovered table '{table}'"
+                    ))
+                })?;
             super::schema::validate_destination(&transaction, table, &dataset.stored_schema)
                 .await?;
         }
@@ -68,11 +120,28 @@ impl PostgresSink {
                 ProjectedSinkBatch::AppendOnly(stored) => {
                     if stored.num_rows() > 0 {
                         copy_batch(&transaction, &batch.table, &stored, self.copy_format).await?;
+                        // copy_batch validates the server's COPY count against
+                        // the stored rows before returning success.
+                        table_rows.accepted(
+                            batch.namespace.as_deref(),
+                            &batch.table,
+                            stored.num_rows() as u64,
+                        );
                         flushes += 1;
                     }
                 }
                 ProjectedSinkBatch::Changelog(changelog) => {
-                    for (run_index, run) in changelog.collapsed_runs()?.into_iter().enumerate() {
+                    let runs = if self.counters.observer().is_enabled() {
+                        changelog.collapsed_runs_with_provenance()?
+                    } else {
+                        changelog.collapsed_runs()?
+                    };
+                    let logical_rows = self
+                        .counters
+                        .observer()
+                        .is_enabled()
+                        .then(|| accepted_changelog_rows(&changelog, &runs));
+                    for (run_index, run) in runs.into_iter().enumerate() {
                         if run.batch.num_rows() == 0 {
                             continue;
                         }
@@ -125,10 +194,22 @@ impl PostgresSink {
                         }
                         flushes += 1;
                     }
+                    if let Some(logical_rows) = logical_rows {
+                        match logical_rows {
+                            Ok(rows) => table_rows.accepted(
+                                batch.namespace.as_deref(),
+                                &batch.table,
+                                rows as u64,
+                            ),
+                            Err(error) => self.counters.observer().report_error(error),
+                        }
+                    }
                 }
             }
         }
         transaction.commit().await?;
+        table_rows.committed();
+        observation.finish(crate::metrics::observation::Outcome::Succeeded);
         self.counters.add_busy(started.elapsed());
         self.counters.add_rows(
             delivery
@@ -149,6 +230,32 @@ impl PostgresSink {
         }
         Ok(())
     }
+}
+
+fn accepted_changelog_rows(
+    changelog: &transferia_core::ChangelogBatch,
+    runs: &[transferia_core::ChangelogRun],
+) -> Result<usize, ObservationError> {
+    if changelog.operations().iter().all(|operation| {
+        matches!(
+            operation,
+            transferia_core::ChangeOperation::Create
+                | transferia_core::ChangeOperation::SnapshotRead
+        )
+    }) {
+        // Insert-only input is not deduplicated by the legacy producer's count.
+        return Ok(changelog.rows().num_rows());
+    }
+    let mut origins = std::collections::BTreeSet::new();
+    for run in runs {
+        origins.extend(
+            run.logical_event_positions()
+                .ok_or(ObservationError::Unavailable)?
+                .iter()
+                .copied(),
+        );
+    }
+    Ok(origins.len())
 }
 
 async fn create_staging_table(
@@ -386,3 +493,7 @@ impl Sink for PostgresSink {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tests/writer_observation.rs"]
+mod tests;

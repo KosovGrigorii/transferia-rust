@@ -24,5 +24,5 @@ pub use delivery::{
 };
 pub use failure::{DataPlaneFailure, DataPlaneResult, FailureDisposition};
 pub use memory::{MemoryReservation, PipelineMemory};
-pub use sink::{Sink, SinkBatch, SinkIo};
+pub use sink::{DeliveryTiming, PushElapsed, Sink, SinkBatch, SinkIo};
 pub use source::{CommitMarker, CommitMarkerTypeMismatch, Source};

@@ -24,6 +24,8 @@ use transferia_core::source::{CommitMarker, Source};
 use super::actor::S3Sink;
 use super::config::S3SinkConfig;
 use super::upload::{ObjectUploader, UploadError};
+use crate::metrics::observation::SinkWriteBoundary;
+use observation::observed_counters;
 
 #[test]
 fn path_label_preserves_the_path_prefix_configuration_key() {
@@ -48,6 +50,8 @@ struct FakeUploader {
     started: Notify,
     completed: Notify,
 }
+
+mod observation;
 
 impl FakeUploader {
     fn immediate(failures: usize) -> Arc<Self> {
@@ -533,7 +537,7 @@ async fn delivery(
                     .collect::<Vec<_>>(),
             ),
         }],
-        meta: DeliveryMeta { source_messages: 1 },
+        meta: DeliveryMeta { source_messages: 1, timing: None },
     }
 }
 
@@ -617,6 +621,7 @@ fn multi_message_delivery(memory: &PipelineMemory, id: u64, offsets: &[i64]) -> 
             ),
         }],
         meta: DeliveryMeta {
+            timing: None,
             source_messages: rows as u64,
         },
     }
@@ -668,6 +673,7 @@ fn spawn_with_capacity(
         keep_system_columns,
         channel_capacity,
         durable_storage(),
+        Arc::new(SinkCounters::new()),
     )
 }
 
@@ -678,6 +684,7 @@ fn spawn_with_storage(
     keep_system_columns: bool,
     channel_capacity: usize,
     storage: Arc<dyn crate::durable::DurableStorage>,
+    counters: Arc<SinkCounters>,
 ) -> (
     mpsc::Sender<Delivery>,
     mpsc::Receiver<SinkEvent>,
@@ -690,7 +697,7 @@ fn spawn_with_storage(
     let sink = S3Sink::new(
         config,
         uploader as Arc<dyn ObjectUploader>,
-        Arc::new(SinkCounters::new()),
+        counters,
         keep_system_columns,
         3,
         test_discovery(keep_system_columns),
@@ -718,6 +725,7 @@ async fn closed_epoch_replay_after_actor_restart_skips_put_and_commits() {
         false,
         8,
         Arc::clone(&durable),
+        Arc::new(SinkCounters::new()),
     );
     first_tx
         .send(delivery(&first_memory, 1, 4, 1_000, false).await)
@@ -733,6 +741,7 @@ async fn closed_epoch_replay_after_actor_restart_skips_put_and_commits() {
 
     let replay_uploader = FakeUploader::immediate(0);
     let replay_memory = PipelineMemory::new(1 << 20);
+    let (counters, writes) = observed_counters();
     let (replay_tx, mut replay_events, replay_cancel, replay_task) = spawn_with_storage(
         config(""),
         Arc::clone(&replay_uploader),
@@ -740,6 +749,7 @@ async fn closed_epoch_replay_after_actor_restart_skips_put_and_commits() {
         false,
         8,
         durable,
+        counters,
     );
     replay_tx
         .send(delivery(&replay_memory, 1, 4, 1_000, false).await)
@@ -756,6 +766,8 @@ async fn closed_epoch_replay_after_actor_restart_skips_put_and_commits() {
     );
     replay_cancel.cancel();
     replay_task.await.unwrap().unwrap();
+    assert!(writes.successes(SinkWriteBoundary::Uploaded).is_empty());
+    assert_eq!(writes.successes(SinkWriteBoundary::Buffered), vec![1]);
 }
 
 async fn replay_objects(uploader: Arc<FakeUploader>) -> Vec<(String, Bytes)> {
@@ -1007,7 +1019,8 @@ async fn commit_waits_for_every_object_before_advancing_within_an_epoch() {
         "bucket: test\nrotation: { max_rows: 100, max_bytes: 1MiB }\nbuffering: { max_epoch_buffers: 8, max_pending_upload_objects: 8, max_buffered_bytes: 8MiB, max_epoch_bytes: 8MiB }\nupload: { multipart_threshold: 25MiB, part_size: 5MiB, parallel_parts: 4, max_in_flight_objects: 1 }\nretry: { initial_backoff: 1ms, max_backoff: 2ms }\n",
     )
     .unwrap();
-    let (tx, mut events, _cancel, task) = spawn(config, Arc::clone(&uploader), memory.clone());
+    let (counters, writes) = observed_counters();
+    let (tx, mut events, _cancel, task) = spawn_with_storage(config, Arc::clone(&uploader), memory.clone(), false, 8, durable_storage(), counters);
 
     tx.send(delivery(&memory, 1, 12, 1_000, false).await)
         .await
@@ -1021,6 +1034,8 @@ async fn commit_waits_for_every_object_before_advancing_within_an_epoch() {
     uploader.wait_for_attempts(1).await;
     uploader.gate.as_ref().unwrap().add_permits(1);
     uploader.wait_for_attempts(2).await;
+    assert!(writes.successes(SinkWriteBoundary::Uploaded).is_empty());
+    assert_eq!(writes.successes(SinkWriteBoundary::Buffered), vec![1, 2]);
     tokio::task::yield_now().await;
     assert!(
         events.try_recv().is_err(),
@@ -1033,6 +1048,7 @@ async fn commit_waits_for_every_object_before_advancing_within_an_epoch() {
         Some(SinkEvent::CommittedThrough(DeliveryId::new(2)))
     );
     task.await.unwrap().unwrap();
+    assert_eq!(writes.successes(SinkWriteBoundary::Uploaded), vec![1, 2]);
 }
 
 #[tokio::test]
@@ -1162,10 +1178,11 @@ async fn partial_epoch_failure_replays_to_the_uninterrupted_object_map() {
             .unwrap();
         let memory = PipelineMemory::new(1 << 20);
         let cancellation = CancellationToken::new();
+        let (counters, writes) = observed_counters();
         let sink = S3Sink::new(
             config,
             uploader as Arc<dyn ObjectUploader>,
-            Arc::new(SinkCounters::new()),
+            counters,
             false,
             3,
             test_discovery(false),
@@ -1182,7 +1199,7 @@ async fn partial_epoch_failure_replays_to_the_uninterrupted_object_map() {
             3,
             Arc::new(crate::metrics::ParseCounters::new()),
         ));
-        (cancellation, task)
+        (cancellation, task, writes)
     };
 
     let objects = Arc::new(Mutex::new(BTreeMap::new()));
@@ -1191,13 +1208,14 @@ async fn partial_epoch_failure_replays_to_the_uninterrupted_object_map() {
         [ReplayUploadPlan::Success, ReplayUploadPlan::Retryable],
     );
     let (commit_tx, mut commit_rx) = mpsc::unbounded_channel();
-    let (_first_cancellation, first_task) = start_pipeline(first_uploader, commit_tx.clone());
+    let (_first_cancellation, first_task, first_writes) = start_pipeline(first_uploader, commit_tx.clone());
     let first_error = tokio::time::timeout(std::time::Duration::from_secs(5), first_task)
         .await
         .expect("partial-epoch pipeline attempt did not stop")
         .expect("partial-epoch pipeline task panicked")
         .expect_err("the injected second-object failure must restart the pipeline");
     assert!(first_error.is_retryable());
+    assert!(first_writes.successes(SinkWriteBoundary::Uploaded).is_empty());
     assert!(matches!(
         commit_rx.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -1220,7 +1238,7 @@ async fn partial_epoch_failure_replays_to_the_uninterrupted_object_map() {
             ReplayUploadPlan::Gated(Arc::clone(&second_replay_gate)),
         ],
     );
-    let (replay_cancellation, replay_task) =
+    let (replay_cancellation, replay_task, replay_writes) =
         start_pipeline(Arc::clone(&replay_uploader), commit_tx);
     replay_uploader.wait_for_attempts(1).await;
     assert!(matches!(
@@ -1242,6 +1260,7 @@ async fn partial_epoch_failure_replays_to_the_uninterrupted_object_map() {
     );
     replay_cancellation.cancel();
     replay_task.await.unwrap().unwrap();
+    assert_eq!(replay_writes.successes(SinkWriteBoundary::Uploaded), vec![2]);
 
     let reference_objects = Arc::new(Mutex::new(BTreeMap::new()));
     let reference_uploader = PersistentReplayUploader::new(
@@ -1249,7 +1268,7 @@ async fn partial_epoch_failure_replays_to_the_uninterrupted_object_map() {
         std::iter::empty::<ReplayUploadPlan>(),
     );
     let (reference_commit_tx, mut reference_commit_rx) = mpsc::unbounded_channel();
-    let (reference_cancellation, reference_task) =
+    let (reference_cancellation, reference_task, _) =
         start_pipeline(reference_uploader, reference_commit_tx);
     assert_eq!(
         tokio::time::timeout(
@@ -1336,7 +1355,8 @@ async fn deterministic_epoch_can_grow_beyond_pipeline_channel_capacity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_epoch_releases_memory_before_a_delivery_tail_closes() {
-    let uploader = FakeUploader::immediate(0);
+    let uploader = FakeUploader::controlled(2);
+    let (counters, writes) = observed_counters();
     let (commit_tx, mut commit_rx) = mpsc::unbounded_channel();
     let message = |offset| Message {
         value: Bytes::from(format!("{{\"id\":{offset},\"nullable\":null}}")),
@@ -1363,7 +1383,7 @@ async fn durable_epoch_releases_memory_before_a_delivery_tail_closes() {
     let sink = S3Sink::new(
         config_with_rotation(2, "", "partitioning: { type: source }\n"),
         Arc::clone(&uploader) as Arc<dyn ObjectUploader>,
-        Arc::new(SinkCounters::new()),
+        counters,
         false,
         3,
         test_discovery(false),
@@ -1381,6 +1401,13 @@ async fn durable_epoch_releases_memory_before_a_delivery_tail_closes() {
         Arc::new(crate::metrics::ParseCounters::new()),
     ));
 
+    uploader.wait_for_attempts(1).await;
+    uploader.release_attempt(0);
+    uploader.wait_for_attempts(2).await;
+    assert!(writes.successes(SinkWriteBoundary::Uploaded).is_empty(),
+        "the first durable epoch is only a contribution to the straddling delivery");
+    assert!(commit_rx.try_recv().is_err());
+    uploader.release_attempt(1);
     for expected in [3, 4] {
         let committed = tokio::time::timeout(core::time::Duration::from_secs(5), commit_rx.recv())
             .await
@@ -1388,6 +1415,8 @@ async fn durable_epoch_releases_memory_before_a_delivery_tail_closes() {
         assert_eq!(committed, Some(expected));
     }
     assert_eq!(uploader.attempts.load(Ordering::Acquire), 2);
+    assert_eq!(writes.successes(SinkWriteBoundary::Uploaded), vec![3, 1],
+        "one whole write per original delivery, not one per epoch contribution");
     cancellation.cancel();
     task.await.unwrap().unwrap();
 }

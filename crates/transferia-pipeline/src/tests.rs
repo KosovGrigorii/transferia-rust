@@ -5,6 +5,8 @@ use arrow::datatypes::{Field, Schema};
 
 use super::*;
 
+mod observation;
+
 struct RecordingSource {
     groups: Arc<std::sync::Mutex<Vec<Vec<i64>>>>,
     fail_commit: bool,
@@ -561,7 +563,7 @@ async fn conservative_parser_estimate_is_not_a_correctness_rejection() {
             id: DeliveryId::new(1),
             payload: ReadPayload::Raw(vec![Message::new(bytes::Bytes::from_static(b"{}"))]),
             memory: Vec::new(),
-            meta: DeliveryMeta { source_messages: 1 },
+            meta: DeliveryMeta { source_messages: 1, timing: None },
         })
         .await
         .unwrap();
@@ -576,6 +578,7 @@ async fn conservative_parser_estimate_is_not_a_correctness_rejection() {
         Arc::new(ParseCounters::new()),
         None,
         cancellation,
+        ObservationHandle::default(),
     )
     .await
     .unwrap();
@@ -602,6 +605,7 @@ async fn idle_parser_task_does_not_construct_a_session_or_hold_a_worker() {
         Arc::new(ParseCounters::new()),
         None,
         cancellation.clone(),
+        ObservationHandle::default(),
     ));
 
     tokio::task::yield_now().await;
@@ -628,7 +632,7 @@ async fn parser_session_state_is_preserved_across_blocking_workers() {
                 id: DeliveryId::new(id),
                 payload: ReadPayload::Raw(vec![Message::new(bytes::Bytes::from_static(b"{}"))]),
                 memory: Vec::new(),
-                meta: DeliveryMeta { source_messages: 1 },
+                meta: DeliveryMeta { source_messages: 1, timing: None },
             })
             .await
             .unwrap();
@@ -644,6 +648,7 @@ async fn parser_session_state_is_preserved_across_blocking_workers() {
         Arc::new(ParseCounters::new()),
         None,
         cancellation,
+        ObservationHandle::default(),
     )
     .await
     .unwrap();
@@ -673,14 +678,17 @@ async fn commit_through_submits_the_contiguous_prefix_as_one_source_group() {
         CommitEntry {
             id: DeliveryId::new(1),
             marker: Some(CommitMarker::new(11_i64)),
+            push: None,
         },
         CommitEntry {
             id: DeliveryId::new(2),
             marker: None,
+            push: None,
         },
         CommitEntry {
             id: DeliveryId::new(3),
             marker: Some(CommitMarker::new(33_i64)),
+            push: None,
         },
     ]);
 
@@ -716,6 +724,7 @@ async fn commit_through_rejects_an_unknown_sink_delivery_as_fatal() {
     let mut ledger = VecDeque::from([CommitEntry {
         id: DeliveryId::new(1),
         marker: Some(CommitMarker::new(11_i64)),
+        push: None,
     }]);
 
     let error = commit_through(
@@ -1202,6 +1211,8 @@ async fn source_failure_remains_primary_when_awaited_shutdown_also_fails() {
 
 #[tokio::test]
 async fn failed_grouped_commit_keeps_the_ledger_for_pipeline_recovery() {
+    let observations = Arc::new(observation::Events::default());
+    let observer = observation::observer(observations.clone());
     let mut source: Box<dyn Source> = Box::new(RecordingSource {
         groups: Arc::new(std::sync::Mutex::new(Vec::new())),
         fail_commit: true,
@@ -1212,14 +1223,24 @@ async fn failed_grouped_commit_keeps_the_ledger_for_pipeline_recovery() {
         CommitEntry {
             id: DeliveryId::new(1),
             marker: Some(CommitMarker::new(11_i64)),
+            push: Some(AcceptedPush {
+                observer: observer.clone(),
+                timing: observation::completed_timing(Duration::ZERO),
+                write_acknowledged: false,
+            }),
         },
         CommitEntry {
             id: DeliveryId::new(2),
             marker: Some(CommitMarker::new(22_i64)),
+            push: Some(AcceptedPush {
+                observer: observer.clone(),
+                timing: observation::completed_timing(Duration::ZERO),
+                write_acknowledged: false,
+            }),
         },
     ]);
 
-    let progress = PipelineProgress::new();
+    let progress = PipelineProgress::with_observer(observer);
     let error = commit_through(
         &mut source,
         &mut ledger,
@@ -1235,6 +1256,8 @@ async fn failed_grouped_commit_keeps_the_ledger_for_pipeline_recovery() {
         .contains("source commit failed through delivery 2"));
     assert_eq!(ledger.len(), 2);
     assert!(!progress.advanced_since(0));
+    assert_eq!(observations.write_acks.lock().unwrap().len(), 2);
+    assert!(observations.pushes.lock().unwrap().is_empty());
 }
 
 fn row_count_batch(table: &str, is_dlq: bool, rows: usize) -> SinkBatch {
@@ -1349,6 +1372,7 @@ async fn failed_source_commit_does_not_publish_snapshot_rows() {
     let mut ledger = VecDeque::from([CommitEntry {
         id: DeliveryId::new(1),
         marker: Some(CommitMarker::new(11_i64)),
+        push: None,
     }]);
 
     commit_through(
@@ -1378,6 +1402,7 @@ async fn invalid_row_count_commit_cannot_advance_the_source() {
     let mut ledger = VecDeque::from([CommitEntry {
         id: DeliveryId::new(1),
         marker: Some(CommitMarker::new(11_i64)),
+        push: None,
     }]);
 
     let error = commit_through(

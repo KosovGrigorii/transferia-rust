@@ -14,6 +14,7 @@ use crate::delivery::preparation::{
 use transferia_core::delivery::{DatasetRole, DeliveryDiscovery, DeliveryDiscoveryRequest};
 use transferia_core::failure::{DataPlaneFailure, DataPlaneResult};
 use transferia_core::memory::PipelineMemory;
+use transferia_delivery_contracts::metrics::observation::{Outcome, PhaseKind};
 use transferia_delivery_contracts::metrics::{
     spawn_stats_reporter, MetricsRegistry, ParseCounters, SinkCounters,
 };
@@ -880,6 +881,7 @@ async fn start_execution_phase(
             parse_counters,
             sink_counters,
             startup,
+            worker_index,
         ));
     }
     if let Err(error) = wait_for_partition_startup(startup_receivers, &base.cancellation).await {
@@ -1032,17 +1034,59 @@ async fn run_partition_task(
     parse_counters: Arc<ParseCounters>,
     sink_counters: Arc<SinkCounters>,
     startup: oneshot::Sender<()>,
+    worker_index: u32,
+) -> DataPlaneResult<PartitionTaskCompletion> {
+    let observer = sink_counters.observer().clone();
+    observer.set_scope(worker_index, 0);
+    let phase = match dependencies.phase {
+        SourcePhase::Snapshot => PhaseKind::Snapshot,
+        SourcePhase::Stream => PhaseKind::Stream,
+    };
+    let scope = observer.phase(phase);
+    let result = run_partition_task_inner(
+        partition_id,
+        dependencies,
+        parse_counters,
+        sink_counters,
+        startup,
+        worker_index,
+    )
+    .await;
+    scope.finish(match &result {
+        Ok(PartitionTaskCompletion::Cancelled) => Outcome::Cancelled,
+        Ok(PartitionTaskCompletion::FiniteSourceDrained) => Outcome::Succeeded,
+        Err(_) => Outcome::Failed,
+    });
+    result
+}
+
+async fn run_partition_task_inner(
+    partition_id: i64,
+    dependencies: PipelineDependencies,
+    parse_counters: Arc<ParseCounters>,
+    sink_counters: Arc<SinkCounters>,
+    startup: oneshot::Sender<()>,
+    worker_index: u32,
 ) -> DataPlaneResult<PartitionTaskCompletion> {
     let mut restart_policy = PartitionRestartPolicy::new();
     let retry_seed = stable_retry_seed(&partition_id.to_le_bytes());
-    let progress = Arc::new(PipelineProgress::new());
+    let observer = sink_counters.observer().clone();
+    let progress = Arc::new(PipelineProgress::with_observer(observer.clone()));
     let mut startup = Some(startup);
+    let mut attempt = 0_u64;
 
     loop {
         if dependencies.cancellation.is_cancelled() {
             return Ok(PartitionTaskCompletion::Cancelled);
         }
         let attempt_token = dependencies.cancellation.child_token();
+        attempt = attempt.saturating_add(1);
+        observer.set_scope(worker_index, attempt);
+        let phase = match dependencies.phase {
+            SourcePhase::Snapshot => PhaseKind::Snapshot,
+            SourcePhase::Stream => PhaseKind::Stream,
+        };
+        let scope = observer.attempt(phase);
         let progress_checkpoint = progress.checkpoint();
         let attempt_row_counts = dependencies
             .completed_snapshot_rows
@@ -1063,6 +1107,13 @@ async fn run_partition_task(
         )
         .await;
         attempt_token.cancel();
+        scope.finish(if dependencies.cancellation.is_cancelled() {
+            Outcome::Cancelled
+        } else if result.is_ok() {
+            Outcome::Succeeded
+        } else {
+            Outcome::Failed
+        });
 
         if let (Some(completed), Some(attempt)) = (
             &dependencies.completed_snapshot_rows,

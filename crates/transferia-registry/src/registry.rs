@@ -119,6 +119,12 @@ pub struct SourcePreviewMetadataItem {
 /// Implementations own installation resolution and component registration;
 /// delivery orchestration depends only on this connector-neutral port.
 pub trait Composition: Send + Sync {
+    fn metrics_observer(
+        &self,
+    ) -> Option<Arc<dyn transferia_delivery_contracts::metrics::observation::MetricsObserver>> {
+        None
+    }
+
     fn fingerprint(&self) -> &str;
 
     fn definitions(&self) -> &[ConnectorDefinition];

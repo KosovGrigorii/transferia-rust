@@ -35,6 +35,18 @@ pub struct MySqlSink {
     insert_rows: usize,
 }
 
+fn accept_processed_input(
+    accepted: &mut Option<std::collections::BTreeMap<(String, Arc<str>), u128>>,
+    database: &str,
+    batch: &transferia_core::sink::SinkBatch,
+) {
+    if let Some(counts) = accepted {
+        *counts
+            .entry((database.to_owned(), batch.table.clone()))
+            .or_default() += batch.rows() as u128;
+    }
+}
+
 impl MySqlSink {
     pub fn new(
         connection: Conn,
@@ -55,6 +67,7 @@ impl MySqlSink {
     }
 
     async fn write_delivery(&mut self, delivery: &Delivery) -> anyhow::Result<()> {
+        let observation = self.counters.observer().write_deliveries([delivery]);
         for batch in &delivery.outputs {
             self.limits.validate_batch(&self.discovery, batch)?;
             let dataset = self
@@ -76,6 +89,11 @@ impl MySqlSink {
             .map(|batch| project_sink_batch(&self.discovery, batch))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let started = std::time::Instant::now();
+        let mut accepted = self
+            .counters
+            .observer()
+            .is_enabled()
+            .then(std::collections::BTreeMap::<(String, Arc<str>), u128>::new);
         self.connection.query_drop("START TRANSACTION").await?;
         let write_result = async {
             let mut flushes = 0_u64;
@@ -154,6 +172,10 @@ impl MySqlSink {
                         }
                     }
                 }
+                // This producer counts original processed events once, not the
+                // number of SQL rows produced by collapse or PK expansion.
+                // Publication remains after the successful transaction COMMIT.
+                accept_processed_input(&mut accepted, database, batch);
                 rows += batch.rows() as u64;
                 bytes += batch.bytes() as u64;
             }
@@ -176,6 +198,23 @@ impl MySqlSink {
             }
         };
         self.counters.add_busy(started.elapsed());
+        if let Some(counts) = accepted {
+            for ((database, table), rows) in counts {
+                match u64::try_from(rows) {
+                    Ok(rows) => self.counters.observer().record(
+                        crate::metrics::observation::Observation::SinkRowsAccepted {
+                            namespace: Some(&database),
+                            table: &table,
+                            rows,
+                        },
+                    ),
+                    Err(_) => self.counters.observer().report_error(
+                        crate::metrics::observation::ObservationError::InvalidMeasurement,
+                    ),
+                }
+            }
+        }
+        observation.finish(crate::metrics::observation::Outcome::Succeeded);
         self.counters.add_rows(rows);
         self.counters.add_bytes(bytes);
         for _ in 0..flushes {

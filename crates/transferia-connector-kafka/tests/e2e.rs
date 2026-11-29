@@ -221,7 +221,7 @@ async fn send_delivery(sink: Box<dyn transferia_core::sink::Sink>) -> anyhow::Re
                 memory: memory.reserve_transform(bytes),
                 system_columns: SystemColumns::default(),
             }],
-            meta: DeliveryMeta { source_messages: 2 },
+            meta: DeliveryMeta { source_messages: 2, timing: None },
         })
         .await?;
     drop(delivery_tx);

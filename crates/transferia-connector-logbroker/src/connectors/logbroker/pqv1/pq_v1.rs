@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex as StdMutex;
+use std::time::Instant;
 
 use anyhow::anyhow;
 use futures_util::future::BoxFuture;
@@ -33,6 +34,9 @@ use crate::connectors::logbroker::proto::pers_queue::v1::{
 };
 use crate::connectors::logbroker::proto::status_ids::StatusCode;
 use crate::metrics::SourceCounters;
+use crate::metrics::observation::{
+    Observation, ObservationError, ObservationHandle, SourceByteKind, SourceMemoryKind,
+};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio_util::sync::CancellationToken;
 use tonic::Request;
@@ -608,6 +612,51 @@ struct PqV1ClientInner {
     terminal_failure: watch::Sender<Option<Arc<TerminalFailure>>>,
     session_token: CancellationToken,
     network_timeout: core::time::Duration,
+    observation: ObservationHandle,
+    uncommitted_payload_bytes: StdMutex<Option<u64>>,
+}
+
+impl PqV1ClientInner {
+    /// This lock owns only telemetry. Publish under it so a delayed decode
+    /// sample cannot overwrite a newer enqueue-time zero. Never acquire the
+    /// business pending-cookie lock here or call this while holding that lock.
+    fn observe_payload_bytes(&self, update: impl FnOnce(u64) -> Option<u64>) -> Option<u64> {
+        if !self.observation.is_enabled() {
+            return None;
+        }
+        let mut bytes = match self.uncommitted_payload_bytes.lock() {
+            Ok(bytes) => bytes,
+            Err(poisoned) => {
+                let mut bytes = poisoned.into_inner();
+                *bytes = None;
+                self.observation.report_error(ObservationError::Unavailable);
+                bytes
+            }
+        };
+        let previous = *bytes;
+        *bytes = previous.and_then(update); // None stays unavailable for this client lifetime.
+        if previous.is_some() && bytes.is_none() {
+            self.observation.report_error(ObservationError::InvalidMeasurement);
+        }
+        self.observation.record(Observation::SourceMemory {
+            kind: SourceMemoryKind::UnacknowledgedMessageValues,
+            bytes: *bytes,
+        });
+        *bytes
+    }
+
+    fn observe_decoded(&self, parts: &[DecodedPart]) {
+        if !self.observation.is_enabled() {
+            return;
+        }
+        let bytes = parts.iter().flat_map(|part| &part.msgs).try_fold(0_u64, |total, message| {
+            total.checked_add(u64::try_from(message.data.len()).ok()?)
+        });
+        self.observe_payload_bytes(|current| current.checked_add(bytes?));
+        if let Some(bytes) = bytes {
+            self.observation.record(Observation::SourceBytes { kind: SourceByteKind::MessageValue, bytes });
+        }
+    }
 }
 
 struct PendingCommit {
@@ -1199,7 +1248,10 @@ impl PqV1Client {
             terminal_failure,
             session_token: session_token.clone(),
             network_timeout,
+            observation: source_counters.observer().clone(),
+            uncommitted_payload_bytes: StdMutex::new(source_counters.observer().is_enabled().then_some(0)),
         });
+        inner.observe_payload_bytes(Some);
 
         // Capacity one is sufficient because each completed admission sends exactly one next
         // `Read`. The response task never waits for memory, decompression, or partition dispatch,
@@ -1288,6 +1340,8 @@ impl PqV1Client {
                 let PendingDataBatch { kind, raw_memory } = batch;
                 let parts = match kind {
                     PendingDataKind::Discard { parts } => {
+                        // No decoded content exists in this explicit mode.
+                        data_inner.observe_payload_bytes(|_| None);
                         let _shrunk = raw_memory.shrink_to(output_bytes);
                         let mut discarded = Vec::with_capacity(parts.len());
                         for (pid, cookie) in parts {
@@ -1385,6 +1439,7 @@ impl PqV1Client {
                         }
                     }
                 };
+                data_inner.observe_decoded(&parts);
                 dispatch_parts(&data_inner, parts).await;
 
                 if let Err(error) = request_next_read(&data_read_credit_tx) {
@@ -1423,6 +1478,39 @@ impl PqV1Client {
         partition_id: i64,
         cookies: Vec<CommitCookie>,
     ) -> anyhow::Result<()> {
+        self.commit_observed(partition_id, cookies, None, &[]).await
+    }
+
+    async fn commit_observed(
+        &self,
+        partition_id: i64,
+        cookies: Vec<CommitCookie>,
+        payload_bytes: Option<u64>,
+        markers: &[CommitMarker],
+    ) -> anyhow::Result<()> {
+        let (waiter, enqueued_at, timeout) = self.enqueue_commit(partition_id, cookies)?;
+        if self.inner.observation.is_enabled() {
+            self.inner.observe_payload_bytes(|current| current.checked_sub(payload_bytes?));
+            if markers.is_empty() {
+                self.inner.observation.report_error(ObservationError::InvalidMeasurement);
+                self.inner.observation.record(Observation::SourceCommitEnqueued { elapsed: None });
+            }
+            for marker in markers {
+                let elapsed = marker.timing().and_then(|timing| timing.elapsed(enqueued_at));
+                if elapsed.is_none() {
+                    self.inner.observation.report_error(ObservationError::InvalidMeasurement);
+                }
+                self.inner.observation.record(Observation::SourceCommitEnqueued { elapsed });
+            }
+        }
+        self.wait_commit(partition_id, waiter, timeout).await
+    }
+
+    fn enqueue_commit(
+        &self,
+        partition_id: i64,
+        cookies: Vec<CommitCookie>,
+    ) -> anyhow::Result<(Arc<PendingCommit>, Instant, tokio::time::Sleep)> {
         anyhow::ensure!(
             !cookies.is_empty(),
             "PQv1 commit for partition {partition_id} has no cookies"
@@ -1469,6 +1557,20 @@ impl PqV1Client {
             anyhow::bail!("PQv1 request channel closed while committing partition {partition_id}");
         }
 
+        // Anchor both clocks before any observation work. Waiting retains the
+        // original ACK/cancellation semantics and cannot restart this timeout.
+        let enqueued_at = Instant::now();
+        let timeout = tokio::time::sleep(self.inner.network_timeout);
+        Ok((waiter, enqueued_at, timeout))
+    }
+
+    async fn wait_commit(
+        &self,
+        partition_id: i64,
+        waiter: Arc<PendingCommit>,
+        timeout: tokio::time::Sleep,
+    ) -> anyhow::Result<()> {
+        tokio::pin!(timeout);
         tokio::select! {
             biased;
             () = waiter.wait() => match waiter.state.load(Ordering::Acquire) {
@@ -1484,7 +1586,7 @@ impl PqV1Client {
                     }
                 }
             }
-            () = tokio::time::sleep(self.inner.network_timeout) => {
+            () = &mut timeout => {
                 match abandon_pending_commit(&self.inner, &waiter)? {
                     AbandonCommitResult::Acknowledged => Ok(()),
                     AbandonCommitResult::Abandoned => {
@@ -1564,11 +1666,10 @@ impl Source for PqV1Source {
                 let mut messages = Vec::with_capacity(first.msgs.len());
                 let mut memory = Vec::new();
                 let mut cookies = Vec::new();
-                if let Err(error) =
-                    self.append_part(first, &mut messages, &mut memory, &mut cookies)
-                {
-                    return Err(DataPlaneFailure::fatal(error).into());
-                }
+                let payload_bytes = match self.append_part(first, &mut messages, &mut memory, &mut cookies) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return Err(DataPlaneFailure::fatal(error).into()),
+                };
                 let current_failure = self.terminal_failure.borrow().clone();
                 if let Some(error) = current_failure {
                     return surface_terminal_failure(error.as_ref());
@@ -1577,6 +1678,7 @@ impl Source for PqV1Source {
                     CommitMarker::new(PqV1CommitMarker {
                         partition_id: self.partition_id,
                         cookies,
+                        payload_bytes,
                     })
                 });
                 Ok(SourceBatch::Raw {
@@ -1597,6 +1699,7 @@ impl Source for PqV1Source {
         Box::pin(async move {
             let result: anyhow::Result<()> = async {
                 let mut cookies = Vec::new();
+                let mut payload_bytes = self.client.inner.observation.is_enabled().then_some(0_u64);
                 for marker in markers {
                     let marker = marker.value::<PqV1CommitMarker>().map_err(|error| {
                         anyhow::Error::from(DataPlaneFailure::fatal(anyhow!(error)))
@@ -1610,8 +1713,9 @@ impl Source for PqV1Source {
                         .into());
                     }
                     cookies.extend(marker.cookies.iter().copied());
+                    payload_bytes = payload_bytes.and_then(|total| total.checked_add(marker.payload_bytes?));
                 }
-                self.client.commit(self.partition_id, cookies).await
+                self.client.commit_observed(self.partition_id, cookies, payload_bytes, markers).await
             }
             .await;
             result.map_err(DataPlaneFailure::retryable_or_passthrough)
@@ -1626,7 +1730,7 @@ impl PqV1Source {
         messages: &mut Vec<Message>,
         memory: &mut Vec<MemoryReservation>,
         cookies: &mut Vec<CommitCookie>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<u64>> {
         anyhow::ensure!(
             part.pid == self.partition_id,
             "PQv1 partition mismatch: source={}, batch={}",
@@ -1644,7 +1748,14 @@ impl PqV1Source {
         }
         let decoded_metadata = DECODED_PART_METADATA_BYTES
             .saturating_add(msgs.len().saturating_mul(DECODED_MESSAGE_METADATA_BYTES));
+        // Reuse the normal message conversion traversal. Invalid or unavailable
+        // accounting (including pre-decode discard) never becomes a guessed zero.
+        let mut payload_bytes = self.client.inner.observe_payload_bytes(Some).map(|_| 0_u64);
+        let measured = payload_bytes.is_some();
         for message in msgs {
+            payload_bytes = payload_bytes.and_then(|total| {
+                total.checked_add(u64::try_from(message.data.len()).ok()?)
+            });
             let write_timestamp_ms = i64::try_from(message.write_timestamp_ms)?;
             messages.push(Message {
                 value: message.data,
@@ -1662,7 +1773,10 @@ impl PqV1Source {
         let output_bytes = part_memory.bytes().saturating_sub(decoded_metadata).max(1);
         let _shrunk = part_memory.shrink_to(output_bytes);
         memory.push(part_memory);
-        Ok(())
+        if measured && payload_bytes.is_none() {
+            self.client.inner.observe_payload_bytes(|_| None);
+        }
+        Ok(payload_bytes)
     }
 }
 

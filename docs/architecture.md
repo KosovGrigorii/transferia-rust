@@ -71,6 +71,13 @@ the write session of `transferia-connector-logbroker`
 (`logbroker::topic_writer::TopicWriter`): a connection it opens from the export
 worker spawns its tasks with `spawn_inheriting_scope`.
 
+## Runtime observations
+
+Runtime measurements for embedders are described in
+[Runtime observations](metrics-observation.md). Neutral observation and process
+sampling contracts live in `transferia-delivery-contracts::metrics`; named
+registries, aggregation policy and exporters belong to the embedder.
+
 ## PostgreSQL snapshot execution
 
 PostgreSQL owns its snapshot planning policy, guarded snapshot epoch and shared

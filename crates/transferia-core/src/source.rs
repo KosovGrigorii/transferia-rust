@@ -4,6 +4,7 @@ use futures_util::future::BoxFuture;
 
 use crate::data::message::SourceBatch;
 use crate::failure::DataPlaneResult;
+use crate::sink::DeliveryTiming;
 
 // ---------------------------------------------------------------------------
 // CommitMarker
@@ -13,6 +14,7 @@ use crate::failure::DataPlaneResult;
 pub struct CommitMarker {
     value: Arc<dyn core::any::Any + Send + Sync>,
     type_name: &'static str,
+    timing: Option<Arc<DeliveryTiming>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +40,21 @@ impl CommitMarker {
         Self {
             value: Arc::new(marker),
             type_name: core::any::type_name::<T>(),
+            timing: None,
         }
+    }
+
+    /// Attach existing delivery observation state to a cloned durability marker.
+    /// The provider payload and its identity remain unchanged.
+    #[must_use]
+    pub fn with_timing(mut self, timing: Arc<DeliveryTiming>) -> Self {
+        self.timing = Some(timing);
+        self
+    }
+
+    #[must_use]
+    pub fn timing(&self) -> Option<&DeliveryTiming> {
+        self.timing.as_deref()
     }
 
     pub fn value<T: 'static>(&self) -> Result<&T, CommitMarkerTypeMismatch> {

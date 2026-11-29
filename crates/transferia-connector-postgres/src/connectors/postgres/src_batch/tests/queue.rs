@@ -98,8 +98,14 @@ fn lane_can_read_next_task_while_previous_task_waits_for_ack() {
     assert_eq!(lane.offset().unwrap(), 3);
     let (_, more_rows) = lane.emit_rows(&second, 3, 7).unwrap();
     let end_second = finish(&lane, &second);
+    assert_eq!(
+        lane.acknowledged_offset().unwrap(),
+        0,
+        "read completion is not durable progress"
+    );
     lane.acknowledge(&[rows, end_first, more_rows, end_second]).unwrap();
     assert_eq!(lane.offset().unwrap(), 10);
+    assert_eq!(lane.acknowledged_offset().unwrap(), 10);
     queue.ensure_complete().unwrap();
 }
 

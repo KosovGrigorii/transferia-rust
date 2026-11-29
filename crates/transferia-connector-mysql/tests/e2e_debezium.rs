@@ -569,7 +569,7 @@ async fn serialize_tables(
             &Delivery {
                 id: DeliveryId::new(delivery_id),
                 outputs,
-                meta: DeliveryMeta { source_messages },
+                meta: DeliveryMeta { source_messages, timing: None },
             },
             discovery,
             &NO_LIMITS,

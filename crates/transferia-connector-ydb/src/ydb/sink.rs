@@ -843,6 +843,7 @@ enum EncodedAction {
 
 impl YdbSink {
     async fn write_delivery(&mut self, delivery: &Delivery) -> anyhow::Result<()> {
+        let observation = self.counters.observer().write_deliveries([delivery]);
         if let Some(scope) = &self.speedtest_scope {
             verify_ydb_speedtest_scope(&mut self.client, scope).await?;
         }
@@ -941,6 +942,16 @@ impl YdbSink {
         let mut rows = 0_u64;
         let mut bytes = 0_u64;
         for action in encoded {
+            let accepted_path = self
+                .counters
+                .observer()
+                .is_enabled()
+                .then(|| match &action {
+                    EncodedAction::Upsert(batch) => batch.path.clone(),
+                    EncodedAction::Update { path, .. } | EncodedAction::Delete { path, .. } => {
+                        path.clone()
+                    }
+                });
             let (action_rows, action_bytes) = match action {
                 EncodedAction::Upsert(batch) => {
                     self.client
@@ -976,11 +987,17 @@ impl YdbSink {
                 }
             };
             rows += action_rows;
+            if let Some(path) = accepted_path {
+                self.counters.observer().record(transferia_delivery_contracts::metrics::observation::Observation::SinkRowsAccepted {
+                    table: &path, namespace: None, rows: action_rows,
+                });
+            }
             bytes += action_bytes;
             self.counters.add_flush();
         }
         self.counters.add_busy(started.elapsed());
         self.counters.add_rows(rows);
+        observation.finish(transferia_delivery_contracts::metrics::observation::Outcome::Succeeded);
         self.counters.add_bytes(bytes);
         Ok(())
     }

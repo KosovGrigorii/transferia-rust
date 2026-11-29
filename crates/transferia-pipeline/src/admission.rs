@@ -3,7 +3,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use transferia_core::failure::{DataPlaneFailure, DataPlaneResult};
-use transferia_core::sink::{Delivery, DeliveryId, Sink, SinkEvent, SinkIo};
+use transferia_core::sink::{Delivery, DeliveryId, DeliveryTiming, Sink, SinkEvent, SinkIo};
+use transferia_delivery_contracts::metrics::observation::{ObservationError, ObservationHandle};
 use transferia_core::{DeliveryDiscovery, DiscoveredDataset, PipelineMemory};
 
 /// Orchestration-owned schema validation and preparation. Called only after
@@ -15,6 +16,9 @@ pub enum DatasetStage {
 }
 
 pub trait DatasetAdmission: Send {
+    fn observer(&self) -> transferia_delivery_contracts::metrics::observation::ObservationHandle {
+        transferia_delivery_contracts::metrics::observation::ObservationHandle::default()
+    }
     fn pending_datasets(&self, delivery: &Delivery) -> DataPlaneResult<Vec<DiscoveredDataset>>;
 
     fn prepare(
@@ -29,6 +33,7 @@ pub enum SinkInput {
     Dataset {
         id: DeliveryId,
         dataset: DiscoveredDataset,
+        timing: Option<Arc<DeliveryTiming>>,
     },
 }
 
@@ -38,30 +43,54 @@ pub enum DeliveryOutput {
 }
 
 impl DeliveryOutput {
-    pub async fn send(&self, delivery: Delivery) -> Result<(), ()> {
+    pub async fn send(&self, delivery: Delivery, observation: &ObservationHandle) -> Result<(), ()> {
         match self {
-            Self::Fixed(sender) => sender.send(delivery).await.map_err(|_| ()),
-            Self::Evolving(sender) => sender.send(SinkInput::Data(delivery)).await.map_err(|_| ()),
+            Self::Fixed(sender) => {
+                let permit = sender.reserve().await.map_err(|_| ())?;
+                dispatch_timing(delivery.meta.timing.as_deref(), observation);
+                permit.send(delivery);
+            }
+            Self::Evolving(sender) => {
+                let permit = sender.reserve().await.map_err(|_| ())?;
+                dispatch_timing(delivery.meta.timing.as_deref(), observation);
+                permit.send(SinkInput::Data(delivery));
+            }
         }
+        Ok(())
     }
 
-    pub async fn admit(&self, id: DeliveryId, dataset: DiscoveredDataset) -> anyhow::Result<()> {
+    pub async fn admit(&self, id: DeliveryId, dataset: DiscoveredDataset, timing: Option<Arc<DeliveryTiming>>, observation: &ObservationHandle) -> anyhow::Result<()> {
         match self {
             Self::Fixed(_) => {
                 anyhow::bail!("source emitted a dataset without a configured admission coordinator")
             }
-            Self::Evolving(sender) => sender
-                .send(SinkInput::Dataset { id, dataset })
-                .await
-                .map_err(|_| anyhow::anyhow!("dataset admission channel closed")),
+            Self::Evolving(sender) => {
+                let permit = sender.reserve().await.map_err(|_| anyhow::anyhow!("dataset admission channel closed"))?;
+                dispatch_timing(timing.as_deref(), observation);
+                permit.send(SinkInput::Dataset { id, dataset, timing });
+                Ok(())
+            }
         }
+    }
+}
+
+fn dispatch_timing(timing: Option<&DeliveryTiming>, observation: &ObservationHandle) {
+    if timing.is_some_and(|timing| !timing.dispatch(std::time::Instant::now())) {
+        observation.report_error(ObservationError::InvalidMeasurement);
     }
 }
 
 enum Barrier {
     Rejected(DataPlaneFailure),
-    Source { id: DeliveryId, dataset: DiscoveredDataset },
-    Data { delivery: Delivery, datasets: Vec<DiscoveredDataset> },
+    Source {
+        id: DeliveryId,
+        dataset: DiscoveredDataset,
+        timing: Option<Arc<DeliveryTiming>>,
+    },
+    Data {
+        delivery: Delivery,
+        datasets: Vec<DiscoveredDataset>,
+    },
 }
 
 pub async fn run(
@@ -83,7 +112,9 @@ pub async fn run(
                 cancellation: cancellation.clone(),
             });
             if let Some(delivery) = pending.take() {
-                sender.send(delivery).await.map_err(|_| DataPlaneFailure::retryable(anyhow::anyhow!("sink session input closed")))?;
+                sender.send(delivery).await.map_err(|_| {
+                    DataPlaneFailure::retryable(anyhow::anyhow!("sink session input closed"))
+                })?;
             }
             let barrier = loop {
                 let next = tokio::select! {
@@ -110,9 +141,13 @@ pub async fn run(
                             }
                             result = sender.send(delivery) => result.is_ok(),
                         };
-                        if !sent { break None; }
+                        if !sent {
+                            break None;
+                        }
                     }
-                    Some(SinkInput::Dataset { id, dataset }) => break Some(Barrier::Source { id, dataset }),
+                    Some(SinkInput::Dataset { id, dataset, timing }) => {
+                        break Some(Barrier::Source { id, dataset, timing })
+                    }
                     None => break None,
                 }
             };
@@ -126,13 +161,45 @@ pub async fn run(
         match barrier {
             None => return Ok(()),
             Some(Barrier::Rejected(error)) => return Err(error),
-            Some(Barrier::Source { id, dataset }) => {
-                let discovery = admission.prepare(dataset, DatasetStage::Source).await?;
-                sink.update_discovery(discovery)?;
-                if cancellation.is_cancelled() { return Ok(()); }
-                events.send(SinkEvent::CommittedThrough(id)).await.map_err(|_| {
-                    DataPlaneFailure::retryable(anyhow::anyhow!("source closed before dataset admission commit"))
-                })?;
+            Some(Barrier::Source { id, dataset, timing }) => {
+                let observer = admission.observer();
+                let metadata = observer.is_enabled().then(|| dataset.clone());
+                let started = observer.start_write();
+                let result = async {
+                    let discovery = admission.prepare(dataset, DatasetStage::Source).await?;
+                    sink.update_discovery(discovery)?;
+                    Ok::<(), DataPlaneFailure>(())
+                }
+                .await;
+                if let Some(metadata) = metadata {
+                    use transferia_delivery_contracts::metrics::observation::{
+                        ObservedInput, Outcome,
+                    };
+                    observer.finish_write(
+                        &[ObservedInput::DatasetAdmission(&metadata)],
+                        started,
+                        if result.is_err() {
+                            Outcome::Failed
+                        } else if cancellation.is_cancelled() {
+                            Outcome::Cancelled
+                        } else {
+                            Outcome::Succeeded
+                        },
+                        timing.as_deref(),
+                    );
+                }
+                result?;
+                if cancellation.is_cancelled() {
+                    return Ok(());
+                }
+                events
+                    .send(SinkEvent::CommittedThrough(id))
+                    .await
+                    .map_err(|_| {
+                        DataPlaneFailure::retryable(anyhow::anyhow!(
+                            "source closed before dataset admission commit"
+                        ))
+                    })?;
             }
             Some(Barrier::Data { delivery, datasets }) => {
                 for dataset in datasets {

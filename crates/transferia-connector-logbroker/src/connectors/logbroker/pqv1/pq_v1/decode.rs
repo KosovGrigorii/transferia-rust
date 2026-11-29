@@ -34,6 +34,8 @@ pub struct DecodedMessage {
 pub struct PqV1CommitMarker {
     pub partition_id: i64,
     pub cookies: Vec<CommitCookie>,
+    /// Measured decoded values for these cookies; unrelated to memory leases.
+    pub payload_bytes: Option<u64>,
 }
 
 /// Raw (still-compressed) message handed off to the decompress pool.
