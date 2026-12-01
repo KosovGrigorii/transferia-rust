@@ -52,6 +52,7 @@ impl YdbTopicSink {
         )?;
 
         while let Some(delivery) = io.deliveries.recv().await {
+            let observation = self.counters.observer().write_deliveries([&delivery]);
             let started = std::time::Instant::now();
             let serialized = serialize_delivery(
                 &mut serializer,
@@ -62,6 +63,19 @@ impl YdbTopicSink {
             .await
             .map_err(|error| anyhow::Error::from(DataPlaneFailure::fatal(error)))?;
             let payload_bytes = serialized.payload_bytes()?;
+            let accepted = self.counters.observer().is_enabled().then(|| {
+                serialized
+                    .batches
+                    .iter()
+                    .map(|batch| {
+                        (
+                            batch.namespace.clone(),
+                            batch.table.clone(),
+                            batch.messages.len() as u64,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
             for batch in serialized.batches {
                 let topic = self.config.topic.topic_for_table(&batch.table);
                 let identity = (topic.clone(), batch.table.to_string());
@@ -88,6 +102,18 @@ impl YdbTopicSink {
                 session.write(batch_payloads).await?;
             }
             self.counters.add_rows(serialized.source_rows);
+            if let Some(accepted) = accepted {
+                for (namespace, table, rows) in accepted {
+                    self.counters.observer().record(
+                        crate::metrics::observation::Observation::SinkRowsAccepted {
+                            namespace: namespace.as_deref(),
+                            table: &table,
+                            rows,
+                        },
+                    );
+                }
+            }
+            observation.finish(crate::metrics::observation::Outcome::Succeeded);
             self.counters.add_bytes(payload_bytes);
             self.counters.add_flush();
             self.counters

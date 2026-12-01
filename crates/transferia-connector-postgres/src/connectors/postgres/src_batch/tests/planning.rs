@@ -39,6 +39,53 @@ fn ctid_predicates_keep_native_type_and_open_tails() {
 }
 
 #[test]
+fn observation_uses_source_planning_estimate_and_selected_lane_count() {
+    use crate::metrics::observation::*;
+    struct Estimates(std::sync::Mutex<Vec<(String, Option<String>, RowEstimate)>>);
+    impl MetricsObserver for Estimates {
+        fn observe(
+            &self,
+            _: &ObservationContext,
+            event: Observation<'_>,
+        ) -> Result<(), ObservationError> {
+            if let Observation::SnapshotEstimate {
+                table,
+                namespace,
+                estimate,
+            } = event
+            {
+                self.0.lock().unwrap().push((
+                    table.to_owned(),
+                    namespace.map(str::to_owned),
+                    estimate,
+                ));
+            }
+            Ok(())
+        }
+    }
+    let estimates = std::sync::Arc::new(Estimates(std::sync::Mutex::new(Vec::new())));
+    let observer = ObservationHandle::new(
+        estimates.clone(),
+        ObservationContext {
+            delivery_id: "delivery".into(),
+            pipeline_index: 0,
+            worker_index: 0,
+            partition_id: Some(0),
+            attempt: 1,
+        },
+    );
+    plan(Strategy::Ctid, 2).observe_snapshot_estimate(&observer);
+    assert_eq!(
+        *estimates.0.lock().unwrap(),
+        vec![(
+            "example".to_owned(),
+            Some("public".to_owned()),
+            RowEstimate::Estimated(50.0)
+        )]
+    );
+}
+
+#[test]
 fn typed_keys_are_exactly_escaped_without_logging_values() {
     let plan = plan(Strategy::Indexed, 2);
     let predicate = plan.predicate(&plan.chunks[0]).unwrap();

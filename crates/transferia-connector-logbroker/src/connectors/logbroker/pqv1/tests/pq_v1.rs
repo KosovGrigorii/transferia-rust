@@ -35,6 +35,8 @@ fn test_client_with_requests() -> (
             terminal_failure,
             session_token: CancellationToken::new(),
             network_timeout: core::time::Duration::from_secs(30),
+            observation: ObservationHandle::disabled(),
+            uncommitted_payload_bytes: StdMutex::new(None),
         }),
     };
     (client, request_rx)
@@ -1757,24 +1759,55 @@ async fn decode_preserves_cookie_for_an_empty_partition_part() {
 
 #[tokio::test]
 async fn source_groups_commit_markers_into_one_request_without_draining_data_batches() {
+    use crate::metrics::observation::{MetricsObserver, ObservationContext};
+    use std::io::Write as _;
+    use transferia_core::{DeliveryTiming, PushElapsed};
+
+    #[derive(Default)]
+    struct Events {
+        memory: StdMutex<Vec<Option<u64>>>,
+        enqueued: StdMutex<Vec<Option<PushElapsed>>>,
+    }
+    impl MetricsObserver for Events {
+        fn observe(&self, _: &ObservationContext, event: Observation<'_>) -> Result<(), ObservationError> {
+            match event {
+                Observation::SourceMemory { kind: SourceMemoryKind::UnacknowledgedMessageValues, bytes } => {
+                    self.memory.lock().unwrap().push(bytes);
+                }
+                Observation::SourceCommitEnqueued { elapsed } => self.enqueued.lock().unwrap().push(elapsed),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
     let memory = PipelineMemory::new(1024);
-    let (client, mut request_rx) = test_client_with_requests();
+    let (mut client, mut request_rx) = test_client_with_requests();
+    let events = Arc::new(Events::default());
+    let inner = Arc::get_mut(&mut client.inner).unwrap();
+    inner.observation = ObservationHandle::new(events.clone(), ObservationContext {
+        delivery_id: "delivery".into(), pipeline_index: 0, worker_index: 0,
+        partition_id: Some(7), attempt: 1,
+    });
+    inner.uncommitted_payload_bytes = StdMutex::new(Some(0));
     let (tx, rx) = mpsc::channel(2);
     let mut source = PqV1Source::new(client.clone(), rx, 7, test_topic());
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(b"message").unwrap();
+    let compressed = gzip.finish().unwrap();
+    assert_ne!(compressed.len(), 7);
     for partition_cookie in [1, 2] {
-        tx.send(DecodedPart {
+        let parts = decode_parts(vec![RawPart {
             pid: 7,
             cookie: Some(cookie(partition_cookie)),
-            msgs: vec![DecodedMessage {
-                data: Bytes::from_static(b"message"),
-                source_id: Bytes::new(),
+            msgs: vec![RawMsg {
+                data: compressed.clone(), codec: 2, uncompressed_size: 7,
+                source_id: Bytes::from_static(b"excluded-key"),
                 offset: partition_cookie,
                 write_timestamp_ms: 10 + partition_cookie,
             }],
-            memory: memory.reserve(7).await,
-        })
-        .await
-        .unwrap();
+        }], &memory.reserve(512).await, &SourceCounters::new()).unwrap();
+        client.inner.observe_decoded(&parts); // Actual data-admission observation boundary.
+        tx.send(parts.into_iter().next().unwrap()).await.unwrap();
     }
 
     let SourceBatch::Raw {
@@ -1793,13 +1826,23 @@ async fn source_groups_commit_markers_into_one_request_without_draining_data_bat
         panic!("expected raw batch");
     };
     let second_marker = second_marker.expect("second commit marker");
+    assert_eq!(memory.source_used(), 0, "parser consumption released both data reservations");
+    assert_eq!(events.memory.lock().unwrap().last(), Some(&Some(14)), "decoded values remain outstanding");
+
+    let timing = || {
+        let timing = Arc::new(DeliveryTiming::default());
+        assert!(timing.dispatch(Instant::now() - core::time::Duration::from_secs(1)));
+        assert!(timing.finish_write(Instant::now()));
+        timing
+    };
 
     let markers = [
-        first_marker,
-        second_marker,
+        first_marker.with_timing(timing()),
+        second_marker.with_timing(timing()),
         CommitMarker::new(PqV1CommitMarker {
             partition_id: 7,
             cookies: vec![cookie(3)],
+            payload_bytes: Some(0),
         }),
     ];
     let mut commit_future = Box::pin(source.commit_offsets(&markers));
@@ -1809,6 +1852,14 @@ async fn source_groups_commit_markers_into_one_request_without_draining_data_bat
     )
     .await
     .is_err());
+    assert_eq!(events.memory.lock().unwrap().last(), Some(&Some(0)), "local enqueue removes payload bytes before server ACK");
+    {
+        let enqueued = events.enqueued.lock().unwrap();
+        assert_eq!(enqueued.len(), 3);
+        assert!(enqueued[0].unwrap().buffered >= core::time::Duration::from_secs(1));
+        assert!(enqueued[1].is_some());
+        assert!(enqueued[2].is_none(), "missing timing is not a delivery error or a fabricated duration");
+    }
     let request = request_rx.recv().await.unwrap();
     let Some(migration_streaming_read_client_message::Request::Commit(commit)) = request.request
     else {
@@ -1837,6 +1888,11 @@ async fn source_groups_commit_markers_into_one_request_without_draining_data_bat
     .await
     .expect("commit must finish after Committed response")
     .unwrap();
+    assert_eq!(events.enqueued.lock().unwrap().len(), 3, "server ACK adds no new enqueue observation");
+    drop(request_rx);
+    assert!(client.commit(7, vec![cookie(4)]).await.is_err());
+    assert_eq!(events.memory.lock().unwrap().last(), Some(&Some(0)), "failed local send cannot change accounting");
+    assert_eq!(events.enqueued.lock().unwrap().len(), 3);
     assert!(client
         .inner
         .pending_commit_cookies

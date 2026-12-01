@@ -124,7 +124,7 @@ async fn pqv1_sink_serializes_json_and_commits_only_after_real_grpc_ack() -> any
                 memory: memory.reserve_transform(bytes),
                 system_columns: SystemColumns::default(),
             }).collect(),
-            meta: DeliveryMeta { source_messages: 2 },
+            meta: DeliveryMeta { source_messages: 2, timing: None },
         })
         .await?;
     drop(delivery_tx);

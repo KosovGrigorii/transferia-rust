@@ -199,6 +199,7 @@ fn clickhouse_changelog_delivery(
             ]),
         }],
         meta: DeliveryMeta {
+            timing: None,
             source_messages: rows as u64,
         },
     })
@@ -261,7 +262,7 @@ async fn discard_sink_runs_through_the_connector_and_actor_boundary() -> anyhow:
         Delivery {
             id: DeliveryId::new(1),
             outputs: Vec::new(),
-            meta: DeliveryMeta { source_messages: 1 },
+            meta: DeliveryMeta { source_messages: 1, timing: None },
         },
     )
     .await
@@ -383,7 +384,7 @@ async fn clickhouse_sink_writes_to_a_real_native_server() -> anyhow::Result<()> 
                 memory: memory.reserve_transform(bytes),
                 system_columns: SystemColumns::default(),
             }],
-            meta: DeliveryMeta { source_messages: 2 },
+            meta: DeliveryMeta { source_messages: 2, timing: None },
         },
     )
     .await?;
@@ -675,7 +676,7 @@ async fn s3_sink_writes_to_a_real_s3_api() -> anyhow::Result<()> {
                 memory: memory.reserve_transform(bytes),
                 system_columns: replay_system_columns.clone(),
             }],
-            meta: DeliveryMeta { source_messages: 1 },
+            meta: DeliveryMeta { source_messages: 1, timing: None },
         },
     )
     .await?;
@@ -735,7 +736,7 @@ async fn s3_sink_writes_to_a_real_s3_api() -> anyhow::Result<()> {
                 memory: replay_memory.reserve_transform(bytes),
                 system_columns: replay_system_columns,
             }],
-            meta: DeliveryMeta { source_messages: 1 },
+            meta: DeliveryMeta { source_messages: 1, timing: None },
         },
     )
     .await?;

@@ -48,6 +48,16 @@ pub struct ChangelogRun {
     pub operation: ChangeOperation,
     pub batch: RecordBatch,
     pub source_versions: Vec<u64>,
+    logical_event_positions: Option<Vec<usize>>,
+}
+
+impl ChangelogRun {
+    /// Original zero-based event positions represented by this physical run.
+    /// A primary-key move can occur in two runs with the same origin position.
+    /// Present only when collapse explicitly requested observation provenance.
+    pub fn logical_event_positions(&self) -> Option<&[usize]> {
+        self.logical_event_positions.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -95,18 +105,24 @@ impl ChangelogBatch {
         reason = "the event-order state machine is clearer when its transitions remain together"
     )]
     pub fn collapsed_runs(&self) -> anyhow::Result<Vec<ChangelogRun>> {
-        self.collapsed_runs_with_changed_columns(&self.changed_columns)
+        self.collapsed_runs_with_changed_columns(&self.changed_columns, false)
+    }
+
+    /// The same data projection with read-only event provenance for observers.
+    pub fn collapsed_runs_with_provenance(&self) -> anyhow::Result<Vec<ChangelogRun>> {
+        self.collapsed_runs_with_changed_columns(&self.changed_columns, true)
     }
 
     /// Collapse changes when every current row is a complete source image.
     pub fn collapsed_full_image_runs(&self) -> anyhow::Result<Vec<ChangelogRun>> {
         let changed_columns = vec![vec![true; self.rows.num_columns()]; self.rows.num_rows()];
-        self.collapsed_runs_with_changed_columns(&changed_columns)
+        self.collapsed_runs_with_changed_columns(&changed_columns, false)
     }
 
     fn collapsed_runs_with_changed_columns(
         &self,
         changed_columns: &[Vec<bool>],
+        provenance: bool,
     ) -> anyhow::Result<Vec<ChangelogRun>> {
         anyhow::ensure!(
             changed_columns.len() == self.rows.num_rows(),
@@ -125,7 +141,7 @@ impl ChangelogBatch {
         )?;
         let keys = converter.convert_columns(&key_columns)?;
         if self.old_primary_keys.is_none() {
-            return self.collapsed_runs_without_old_values(&keys, changed_columns);
+            return self.collapsed_runs_without_old_values(&keys, changed_columns, provenance);
         }
         let old_keys = self
             .old_primary_keys
@@ -138,7 +154,48 @@ impl ChangelogBatch {
             self.collapsed_rows_with_old_values(&keys, &old_keys, changed_columns)?;
         selected.sort_unstable_by_key(|row| row.final_position);
 
-        self.materialize_runs(&selected)
+        let logical_origins = provenance.then(|| self.logical_event_origins(&keys, &old_keys));
+        self.materialize_runs(&selected, provenance, logical_origins.as_deref())
+    }
+
+    /// Observation lineage only: follow an object's old-key -> current-key
+    /// trajectory without changing which physical rows collapse selects.
+    fn logical_event_origins(&self, keys: &Rows, old_keys: &Rows) -> Vec<usize> {
+        fn root(parents: &mut [usize], start: usize) -> usize {
+            let mut current = start;
+            while parents[current] != current {
+                current = parents[current];
+            }
+            let mut previous = start;
+            while parents[previous] != previous {
+                let next = parents[previous];
+                parents[previous] = current;
+                previous = next;
+            }
+            current
+        }
+        let mut parents = (0..self.rows.num_rows()).collect::<Vec<_>>();
+        let mut live = HashMap::new();
+        for (row, operation) in self.operations.iter().enumerate() {
+            match operation {
+                ChangeOperation::Create | ChangeOperation::SnapshotRead => {
+                    live.insert(keys.row(row), row);
+                }
+                ChangeOperation::Update | ChangeOperation::Delete => {
+                    if let Some(previous) = live.remove(&old_keys.row(row)) {
+                        let previous = root(&mut parents, previous);
+                        parents[previous] = row;
+                    }
+                    if *operation == ChangeOperation::Update {
+                        live.insert(keys.row(row), row);
+                    }
+                }
+            }
+        }
+        for row in 0..parents.len() {
+            root(&mut parents, row);
+        }
+        parents
     }
 
     fn collapsed_rows_with_old_values(
@@ -225,6 +282,7 @@ impl ChangelogBatch {
         &self,
         keys: &Rows,
         changed_columns: &[Vec<bool>],
+        provenance: bool,
     ) -> anyhow::Result<Vec<ChangelogRun>> {
         let mut latest = HashMap::<Row<'_>, CollapsedRow>::with_capacity(self.rows.num_rows());
         for (row, changed) in changed_columns.iter().enumerate() {
@@ -294,10 +352,15 @@ impl ChangelogBatch {
         }
         let mut selected = latest.into_values().collect::<Vec<_>>();
         selected.sort_unstable_by_key(|row| row.final_position);
-        self.materialize_runs(&selected)
+        self.materialize_runs(&selected, provenance, None)
     }
 
-    fn materialize_runs(&self, selected: &[CollapsedRow]) -> anyhow::Result<Vec<ChangelogRun>> {
+    fn materialize_runs(
+        &self,
+        selected: &[CollapsedRow],
+        provenance: bool,
+        logical_origins: Option<&[usize]>,
+    ) -> anyhow::Result<Vec<ChangelogRun>> {
         let mut runs = Vec::new();
         let mut start = 0;
         while start < selected.len() {
@@ -386,6 +449,19 @@ impl ChangelogBatch {
                 operation,
                 batch,
                 source_versions,
+                logical_event_positions: provenance.then(|| {
+                    selected[start..end]
+                        .iter()
+                        .map(|row| {
+                            let position = if self.old_primary_keys.is_some() {
+                                row.final_position / 2
+                            } else {
+                                row.final_position
+                            };
+                            logical_origins.map_or(position, |origins| origins[position])
+                        })
+                        .collect()
+                }),
             });
             start = end;
         }

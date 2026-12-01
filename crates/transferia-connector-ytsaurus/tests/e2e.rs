@@ -150,7 +150,7 @@ async fn write_delivery(
         .send(Delivery {
             id: DeliveryId::new(1),
             outputs,
-            meta: DeliveryMeta { source_messages: 3 },
+            meta: DeliveryMeta { source_messages: 3, timing: None },
         })
         .await?;
     drop(delivery_tx);

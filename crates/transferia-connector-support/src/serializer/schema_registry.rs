@@ -900,6 +900,7 @@ impl DeliverySerializer {
                 });
             }
             batches.push(SerializedBatch {
+                namespace: batch.namespace.clone(),
                 table: std::sync::Arc::clone(&batch.table),
                 messages: payloads,
             });

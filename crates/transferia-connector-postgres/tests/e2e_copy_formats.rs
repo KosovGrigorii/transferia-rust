@@ -525,7 +525,7 @@ async fn write_record_batch_after_change(host: &str, port: u16, table: &str, for
                 memory: memory.reserve_transform(bytes),
                 system_columns: SystemColumns::default(),
             }],
-            meta: DeliveryMeta { source_messages: 2 },
+            meta: DeliveryMeta { source_messages: 2, timing: None },
         })
         .await?;
     drop(deliveries);

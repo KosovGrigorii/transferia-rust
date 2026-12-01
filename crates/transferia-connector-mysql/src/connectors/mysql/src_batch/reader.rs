@@ -532,6 +532,12 @@ impl Source for MySqlSource {
                 match next {
                     Some(Ok(row)) => {
                         let row = row.unwrap_raw();
+                        self.counters.observer().record(
+                            crate::metrics::observation::Observation::SourceSnapshotRows {
+                                columns: row.len(),
+                                rows: 1,
+                            },
+                        );
                         let row_value_bytes =
                             retained_row_value_heap_bytes(&row).map_err(DataPlaneFailure::fatal)?;
                         let previous_row_bytes = retained_row_bytes;
@@ -646,6 +652,14 @@ impl Source for MySqlSource {
                     DataPlaneFailure::fatal(anyhow::anyhow!("MySQL source offset overflow"))
                 })?;
             self.counters.add_records(source_rows);
+            self.counters.observer().record(
+                crate::metrics::observation::Observation::SourceItems {
+                    counts: crate::metrics::observation::ItemCounts {
+                        rows: source_rows,
+                        dataset_admissions: 0,
+                    },
+                },
+            );
             Ok(SourceBatch::Typed {
                 tables: vec![TableData::new(
                     Arc::from(self.table.name.as_str()),

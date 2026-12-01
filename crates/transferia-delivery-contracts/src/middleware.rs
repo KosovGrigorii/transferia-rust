@@ -25,6 +25,9 @@ pub struct MiddlewarePreviewContext {
 /// DLQ schema mismatches.
 #[async_trait]
 pub trait Middleware: Send + Sync {
+    fn observation_kind(&self) -> crate::metrics::observation::MiddlewareKind {
+        crate::metrics::observation::MiddlewareKind::Transformer
+    }
     /// Execute the production transform semantics within the preview budget.
     /// Engines with their own allocator must override this to configure that
     /// allocator before executing, rather than checking only the final output.
@@ -112,6 +115,9 @@ pub trait Middleware: Send + Sync {
 
 #[async_trait]
 impl<T: Middleware + ?Sized> Middleware for &T {
+    fn observation_kind(&self) -> crate::metrics::observation::MiddlewareKind {
+        (**self).observation_kind()
+    }
     fn requires_preview_identity_validation(&self) -> bool {
         (**self).requires_preview_identity_validation()
     }
@@ -154,6 +160,9 @@ impl<T: Middleware + ?Sized> Middleware for &T {
 
 #[async_trait]
 impl<T: Middleware + Send + Sync + ?Sized> Middleware for Box<T> {
+    fn observation_kind(&self) -> crate::metrics::observation::MiddlewareKind {
+        (**self).observation_kind()
+    }
     fn requires_preview_identity_validation(&self) -> bool {
         (**self).requires_preview_identity_validation()
     }
@@ -196,6 +205,9 @@ impl<T: Middleware + Send + Sync + ?Sized> Middleware for Box<T> {
 
 #[async_trait]
 impl<T: Middleware + ?Sized> Middleware for Arc<T> {
+    fn observation_kind(&self) -> crate::metrics::observation::MiddlewareKind {
+        (**self).observation_kind()
+    }
     fn requires_preview_identity_validation(&self) -> bool {
         (**self).requires_preview_identity_validation()
     }

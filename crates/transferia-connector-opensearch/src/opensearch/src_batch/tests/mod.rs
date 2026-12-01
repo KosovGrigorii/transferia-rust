@@ -247,15 +247,46 @@ fn hits_become_lossless_document_rows_with_routing_columns() {
 
 #[test]
 fn raw_source_preserves_numeric_lexemes_beyond_json_number_precision() {
-    let source = r#"{"integer":18446744073709551616000,"decimal":0.123456789012345678901}"#;
+    use transferia_delivery_contracts::metrics::observation::*;
+    struct SourceBytes(std::sync::atomic::AtomicU64);
+    impl MetricsObserver for SourceBytes {
+        fn observe(
+            &self,
+            _: &ObservationContext,
+            event: Observation<'_>,
+        ) -> Result<(), ObservationError> {
+            if let Observation::SourceBytes { bytes, .. } = event {
+                self.0
+                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+    let source = r#"{"integer": 18446744073709551616000, "decimal" : 0.123456789012345678901}"#;
     let hit = SearchHit {
         index: "logs".to_owned(),
-        id: "doc".to_owned(),
+        id: "a-document-id-that-must-not-contribute-to-source-bytes".to_owned(),
         routing: None,
         fields: HitFields::default(),
         source: RawValue::from_string(source.to_owned()).unwrap(),
         sort: vec![json!(1)],
     };
+    let bytes = std::sync::Arc::new(SourceBytes(std::sync::atomic::AtomicU64::new(0)));
+    let observer = ObservationHandle::new(
+        bytes.clone(),
+        ObservationContext {
+            delivery_id: "delivery".into(),
+            pipeline_index: 0,
+            worker_index: 0,
+            partition_id: Some(0),
+            attempt: 1,
+        },
+    );
+    super::source::observe_source_bytes(std::slice::from_ref(&hit), &observer);
+    assert_eq!(
+        bytes.0.load(std::sync::atomic::Ordering::Relaxed),
+        source.len() as u64
+    );
     let batch = super::source::hits_to_batch("logs", 0, 0, vec![hit]).unwrap();
     let values = batch
         .column(2)

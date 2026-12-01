@@ -16,7 +16,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use alloc::sync::Arc;
@@ -25,6 +25,9 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use crate::semantics::DeliveryGuarantee;
+
+pub mod observation;
+pub mod process;
 
 const RELAXED: Ordering = Ordering::Relaxed;
 /// Nanoseconds per second (f64) — a typed const avoids the `*_literal_suffix`
@@ -52,6 +55,7 @@ const fn default_metrics_interval_ms() -> u64 {
 /// Per-partition source counters. Filled by the connector's background session
 /// (network bytes + response-wait/decode duty) and `read_batch` (records).
 pub struct SourceCounters {
+    observation: OnceLock<observation::ObservationHandle>,
     records: AtomicU64,
     network_raw_bytes: AtomicU64,
     network_decoded_bytes: AtomicU64,
@@ -60,9 +64,15 @@ pub struct SourceCounters {
 }
 
 impl SourceCounters {
+    pub fn observer(&self) -> &observation::ObservationHandle {
+        static DISABLED: observation::ObservationHandle =
+            observation::ObservationHandle::disabled();
+        self.observation.get().unwrap_or(&DISABLED)
+    }
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            observation: OnceLock::new(),
             records: AtomicU64::new(0),
             network_raw_bytes: AtomicU64::new(0),
             network_decoded_bytes: AtomicU64::new(0),
@@ -163,6 +173,7 @@ impl Default for ParseCounters {
 /// The sink actor records successful writes, rows, Arrow bytes, acknowledged
 /// source messages, and time actively spent in destination I/O attempts.
 pub struct SinkCounters {
+    observation: OnceLock<observation::ObservationHandle>,
     rows: AtomicU64,
     bytes: AtomicU64,
     flushes: AtomicU64,
@@ -177,9 +188,15 @@ pub struct SinkCounters {
 }
 
 impl SinkCounters {
+    pub fn observer(&self) -> &observation::ObservationHandle {
+        static DISABLED: observation::ObservationHandle =
+            observation::ObservationHandle::disabled();
+        self.observation.get().unwrap_or(&DISABLED)
+    }
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            observation: OnceLock::new(),
             rows: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
@@ -353,6 +370,7 @@ fn sink_snap(c: Option<&Arc<SinkCounters>>) -> SinkSnapshot {
 
 #[derive(Default)]
 struct PartitionMetrics {
+    observation: Option<observation::ObservationHandle>,
     parses_rows: bool,
     delivery_guarantee: Option<DeliveryGuarantee>,
     source: Option<Arc<SourceCounters>>,
@@ -374,6 +392,7 @@ struct PartitionSnapshot {
 
 pub struct MetricsRegistry {
     inner: Mutex<HashMap<i64, PartitionMetrics>>,
+    observation: observation::ObservationHandle,
 }
 
 impl Default for MetricsRegistry {
@@ -387,7 +406,32 @@ impl MetricsRegistry {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            observation: observation::ObservationHandle::disabled(),
         }
+    }
+
+    #[must_use]
+    pub fn with_observer(observation: observation::ObservationHandle) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            observation,
+        }
+    }
+
+    pub fn observer(&self, partition: i64) -> observation::ObservationHandle {
+        if !self.observation.is_enabled() {
+            return observation::ObservationHandle::disabled();
+        }
+        let mut entries = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries
+            .entry(partition)
+            .or_default()
+            .observation
+            .get_or_insert_with(|| self.observation.scoped(0, Some(partition), 0))
+            .clone()
     }
 
     #[expect(
@@ -395,6 +439,7 @@ impl MetricsRegistry {
         reason = "the MutexGuard must outlive the entry borrow it hands out"
     )]
     pub fn register_source(&self, partition_id: i64, c: Arc<SourceCounters>) {
+        let _already_registered = c.observation.set(self.observer(partition_id));
         let mut m = self
             .inner
             .lock()
@@ -422,6 +467,7 @@ impl MetricsRegistry {
         reason = "the MutexGuard must outlive the entry borrow it hands out"
     )]
     pub fn register_sink(&self, partition_id: i64, c: Arc<SinkCounters>) {
+        let _already_registered = c.observation.set(self.observer(partition_id));
         let mut m = self
             .inner
             .lock()

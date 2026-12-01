@@ -73,6 +73,7 @@ impl PqV1Sink {
         )?;
 
         while let Some(delivery) = io.deliveries.recv().await {
+            let observation = self.counters.observer().write_deliveries([&delivery]);
             let started = std::time::Instant::now();
             let serialized = serialize_delivery(
                 &mut serializer,
@@ -83,6 +84,19 @@ impl PqV1Sink {
             .await
             .map_err(|error| anyhow::Error::from(DataPlaneFailure::fatal(error)))?;
             let payload_bytes = serialized.payload_bytes()?;
+            let accepted = self.counters.observer().is_enabled().then(|| {
+                serialized
+                    .batches
+                    .iter()
+                    .map(|batch| {
+                        (
+                            batch.namespace.clone(),
+                            batch.table.clone(),
+                            batch.messages.len() as u64,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
             let rows = serialized.source_rows;
             for batch in serialized.batches {
                 let identity = batch.table.to_string();
@@ -90,15 +104,37 @@ impl PqV1Sink {
                     let session = self.connect_session(&identity, &io.cancellation).await?;
                     sessions.insert(identity.clone(), session);
                 }
-                let payloads = batch.messages.into_iter().map(|message| {
-                    anyhow::ensure!(message.key.is_none(), "PQv1 value-only serializer unexpectedly produced a key");
-                    message.value.ok_or_else(|| anyhow::anyhow!("PQv1 value-only serializer produced a tombstone"))
-                }).collect::<anyhow::Result<Vec<_>>>()?;
-                sessions.get_mut(&identity)
+                let payloads = batch
+                    .messages
+                    .into_iter()
+                    .map(|message| {
+                        anyhow::ensure!(
+                            message.key.is_none(),
+                            "PQv1 value-only serializer unexpectedly produced a key"
+                        );
+                        message.value.ok_or_else(|| {
+                            anyhow::anyhow!("PQv1 value-only serializer produced a tombstone")
+                        })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                sessions
+                    .get_mut(&identity)
                     .ok_or_else(|| anyhow::anyhow!("PQv1 writer session disappeared"))?
                     .write_payloads(payloads).await?;
             }
             self.counters.add_rows(rows);
+            if let Some(accepted) = accepted {
+                for (namespace, table, rows) in accepted {
+                    self.counters.observer().record(
+                        crate::metrics::observation::Observation::SinkRowsAccepted {
+                            namespace: namespace.as_deref(),
+                            table: &table,
+                            rows,
+                        },
+                    );
+                }
+            }
+            observation.finish(crate::metrics::observation::Outcome::Succeeded);
             self.counters.add_bytes(payload_bytes);
             self.counters.add_flush();
             self.counters

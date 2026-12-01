@@ -10,6 +10,7 @@ use transferia_core::failure::{DataPlaneFailure, DataPlaneResult};
 use transferia_core::sink::{Delivery, DeliveryId, Sink, SinkEvent, SinkIo};
 use transferia_delivery_contracts::delivery_tracker::DeliveryTracker;
 use transferia_delivery_contracts::metrics::SinkCounters;
+use transferia_delivery_contracts::metrics::observation::{Outcome, SinkWriteBoundary};
 
 use super::bulk::{retry_seed, write_bulk_with_retry, BulkTransport};
 use super::config::OpenSearchSinkConfig;
@@ -81,6 +82,7 @@ impl OpenSearchSink {
         delivery: Delivery,
         pipeline_memory: &transferia_core::memory::PipelineMemory,
     ) -> anyhow::Result<()> {
+        let observation = self.counters.observer().track_write(&delivery, SinkWriteBoundary::Logical);
         for output in &delivery.outputs {
             self.config.validate_batch(&self.discovery, output)?;
         }
@@ -103,7 +105,9 @@ impl OpenSearchSink {
                 &dataset.stored_schema,
                 &batch,
                 self.config.routed_identity,
-            )? {
+            )?
+            .into_iter()
+            {
                 let key = (Arc::clone(&output.table), Arc::clone(&action.id));
                 anyhow::ensure!(
                     ids.insert(key),
@@ -130,7 +134,7 @@ impl OpenSearchSink {
                 .ok_or_else(|| anyhow::anyhow!("OpenSearch encoded delivery size overflow"))
         })?;
         self.progress
-            .accept(delivery.id, prepared.len(), delivery.meta.source_messages)?;
+            .accept(delivery.id, prepared.len(), delivery.meta.source_messages, observation)?;
         if prepared.is_empty() {
             return Ok(());
         }
@@ -381,7 +385,7 @@ async fn write_parallel(
                 }
                 debug_assert!(!chunk.is_empty());
                 let wire = chunk.iter().map(|pending| pending.action.clone()).collect();
-                let (rows, bytes) = write_bulk_with_retry(
+                let result = write_bulk_with_retry(
                     Arc::clone(&transport),
                     &config,
                     &counters,
@@ -390,7 +394,8 @@ async fn write_parallel(
                     wire,
                     retry_seed(partition_id, &index, lane ^ ordinal),
                 )
-                .await?;
+                .await;
+                let (rows, bytes) = result?;
                 counters.add_rows(rows as u64);
                 counters.add_bytes(bytes as u64);
                 counters.add_flush();
@@ -414,6 +419,17 @@ impl Sink for OpenSearchSink {
     }
 
     fn run_session(&mut self, io: SinkIo) -> BoxFuture<'_, DataPlaneResult<()>> {
-        Box::pin(self.run_actor(io))
+        Box::pin(async move {
+            let cancellation = io.cancellation.clone();
+            let result = self.run_actor(io).await;
+            if result.is_err() || cancellation.is_cancelled() {
+                self.progress.abandon_observations(if cancellation.is_cancelled() {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Failed
+                });
+            }
+            result
+        })
     }
 }

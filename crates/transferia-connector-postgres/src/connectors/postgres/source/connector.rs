@@ -8,10 +8,12 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use super::config::{PostgresSourceConfig, TableConfig};
-use crate::connectors::postgres::common::{connect, connect_owned, quote_identifier, validate_identifier};
-use crate::connectors::postgres::src_batch::{ExportedSnapshot, PostgresSource, SnapshotGuard};
+use crate::connectors::postgres::common::{
+    connect, connect_owned, quote_identifier, validate_identifier,
+};
 use crate::connectors::postgres::src_batch::planning::{prepare_table, PreparedTable};
 use crate::connectors::postgres::src_batch::queue::SnapshotQueue;
+use crate::connectors::postgres::src_batch::{ExportedSnapshot, PostgresSource, SnapshotGuard};
 use crate::connectors::postgres::src_batch_and_stream::{
     AmbiguousReplicationSlotCreation, ReplicationSlotBootstrap, SnapshotStreamPreparation,
     SnapshotStreamTracker,
@@ -209,7 +211,9 @@ struct SnapshotExecution {
 impl SnapshotExecution {
     fn topology(&self) -> anyhow::Result<SourceTopology> {
         Ok(SourceTopology::CoLocatedStaticPartitions(
-            (0..self.lanes.len()).map(i64::try_from).collect::<Result<_, _>>()?
+            (0..self.lanes.len())
+                .map(i64::try_from)
+                .collect::<Result<_, _>>()?,
         ))
     }
 }
@@ -1522,7 +1526,13 @@ impl SourceConnector for PostgresSourceConnector {
                         .map_err(classify_replication_connector_error)?;
                     let source = PostgresReplicationSource::new(
                         client,
-                        Arc::clone(&replication_ownership.ok_or_else(|| anyhow::anyhow!("PostgreSQL replication ownership is missing"))?.postgres_lease),
+                        Arc::clone(
+                            &replication_ownership
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("PostgreSQL replication ownership is missing")
+                                })?
+                                .postgres_lease,
+                        ),
                         replication.clone(),
                         replication_ownership
                             .ok_or_else(|| {
@@ -1541,7 +1551,10 @@ impl SourceConnector for PostgresSourceConnector {
                     )
                     .await
                     .map_err(classify_replication_connector_error)?;
-                    return Ok(Box::new(source) as Box<dyn Source>);
+                    return Ok(
+                        Box::new(source.observe_statistics(self.config.connection.clone()))
+                            as Box<dyn Source>,
+                    );
                 }
                 anyhow::ensure!(
                     context.delivery_type == DeliveryType::BatchAndStream
@@ -1553,13 +1566,18 @@ impl SourceConnector for PostgresSourceConnector {
                 Some(stream) => {
                     anyhow::ensure!(stream.snapshot.lock().map_err(|_| anyhow::anyhow!("PostgreSQL snapshot owner state is poisoned"))?.is_some(),
                         "PostgreSQL snapshot owner is unavailable; completed snapshots cannot be replayed");
-                    self.snapshot_plan.get().cloned()
-                        .ok_or_else(|| anyhow::anyhow!("PostgreSQL snapshot queues were not prepared"))?
+                    self.snapshot_plan.get().cloned().ok_or_else(|| {
+                        anyhow::anyhow!("PostgreSQL snapshot queues were not prepared")
+                    })?
                 }
                 None => self.batch_snapshot_plan().await?,
             };
-            let (table_index, lane) = *execution.lanes.get(usize::try_from(partition_id)?)
-                .ok_or_else(|| anyhow::anyhow!("PostgreSQL snapshot lane {partition_id} does not exist"))?;
+            let (table_index, lane) = *execution
+                .lanes
+                .get(usize::try_from(partition_id)?)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("PostgreSQL snapshot lane {partition_id} does not exist")
+                })?;
             let table = execution.tables[table_index].clone();
             let client = observe_external_request("postgres", "connect_snapshot_lane", connect_owned(&self.config.connection)).await?
                 .with_cancellation_timeout(self.snapshot_cleanup_timeout())?;

@@ -29,6 +29,8 @@ pub struct SerializedMessage {
 
 #[derive(Debug)]
 pub struct SerializedBatch {
+    pub namespace: Option<Arc<str>>,
+
     pub table: Arc<str>,
 
     pub messages: Vec<SerializedMessage>,
@@ -152,6 +154,7 @@ impl DebeziumJsonEncoder {
             }
         }
         Ok(SerializedBatch {
+            namespace: batch.namespace.clone(),
             table: Arc::clone(&batch.table),
             messages,
         })

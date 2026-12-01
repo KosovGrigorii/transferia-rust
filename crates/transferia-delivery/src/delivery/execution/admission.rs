@@ -16,19 +16,34 @@ pub(super) struct AdmissionCoordinator {
 }
 
 impl transferia_pipeline::DatasetAdmission for AdmissionCoordinator {
-    fn pending_datasets(&self, delivery: &transferia_core::sink::Delivery) -> DataPlaneResult<Vec<DiscoveredDataset>> {
+    fn observer(&self) -> transferia_delivery_contracts::metrics::observation::ObservationHandle {
+        self.context.counters.observer().clone()
+    }
+    fn pending_datasets(
+        &self,
+        delivery: &transferia_core::sink::Delivery,
+    ) -> DataPlaneResult<Vec<DiscoveredDataset>> {
         let mut pending = Vec::new();
         for batch in &delivery.outputs {
             let existing = self.context.discovery.datasets.iter().find(|dataset| {
                 dataset.name == batch.table && dataset.namespace == batch.namespace
                     && dataset.role == transferia_core::DatasetRole::from_is_dlq(batch.is_dlq)
             });
-            if existing.is_some_and(|dataset| dataset.incoming_schema == *batch.schema) { continue; }
-            let mut dataset = batch.dataset(self.context.keep_system_columns).map_err(DataPlaneFailure::fatal)?;
-            if let Some(existing) = existing { dataset.update_policy = existing.update_policy; }
-            if !pending.iter().any(|previous: &DiscoveredDataset| previous.name == dataset.name
-                && previous.namespace == dataset.namespace && previous.role == dataset.role
-                && previous.incoming_schema == dataset.incoming_schema) {
+            if existing.is_some_and(|dataset| dataset.incoming_schema == *batch.schema) {
+                continue;
+            }
+            let mut dataset = batch
+                .dataset(self.context.keep_system_columns)
+                .map_err(DataPlaneFailure::fatal)?;
+            if let Some(existing) = existing {
+                dataset.update_policy = existing.update_policy;
+            }
+            if !pending.iter().any(|previous: &DiscoveredDataset| {
+                previous.name == dataset.name
+                    && previous.namespace == dataset.namespace
+                    && previous.role == dataset.role
+                    && previous.incoming_schema == dataset.incoming_schema
+            }) {
                 pending.push(dataset);
             }
         }
@@ -50,10 +65,24 @@ impl transferia_pipeline::DatasetAdmission for AdmissionCoordinator {
                 crate::delivery::preparation::validate_middlewares(&self.middlewares, added).await.map_err(DataPlaneFailure::fatal)?
             } else { added };
             let mut combined = self.context.discovery.as_ref().clone();
-            let previous = added.datasets.first().and_then(|new| self.context.discovery.datasets.iter().find(|existing| {
-                existing.namespace == new.namespace && existing.name == new.name && existing.role == new.role
-            })).cloned();
-            if added.datasets.iter().all(|new| self.context.discovery.datasets.iter().any(|existing| existing == new)) {
+            let previous = added
+                .datasets
+                .first()
+                .and_then(|new| {
+                    self.context.discovery.datasets.iter().find(|existing| {
+                        existing.namespace == new.namespace
+                            && existing.name == new.name
+                            && existing.role == new.role
+                    })
+                })
+                .cloned();
+            if added.datasets.iter().all(|new| {
+                self.context
+                    .discovery
+                    .datasets
+                    .iter()
+                    .any(|existing| existing == new)
+            }) {
                 return Ok(Arc::clone(&self.context.discovery));
             }
             if stage == transferia_pipeline::DatasetStage::Source && !self.middlewares.is_empty() {
@@ -64,7 +93,11 @@ impl transferia_pipeline::DatasetAdmission for AdmissionCoordinator {
                 }
             } else {
                 for dataset in &added.datasets {
-                    combined.datasets.retain(|existing| !(existing.namespace == dataset.namespace && existing.name == dataset.name && existing.role == dataset.role));
+                    combined.datasets.retain(|existing| {
+                        !(existing.namespace == dataset.namespace
+                            && existing.name == dataset.name
+                            && existing.role == dataset.role)
+                    });
                     combined.datasets.push(dataset.clone());
                 }
             }

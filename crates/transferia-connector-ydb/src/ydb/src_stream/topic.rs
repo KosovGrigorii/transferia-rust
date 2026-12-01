@@ -744,6 +744,12 @@ impl TopicSession {
         // transport-raw byte measurement is available at this boundary.
         self.counters
             .add_network_decoded_bytes(u64::try_from(raw_bytes).unwrap_or(u64::MAX));
+        self.counters
+            .observer()
+            .record(crate::metrics::observation::Observation::SourceBytes {
+                kind: crate::metrics::observation::SourceByteKind::MessageValue,
+                bytes: raw_bytes as u64,
+            });
         self.uncommitted_batches = self
             .uncommitted_batches
             .checked_add(1)

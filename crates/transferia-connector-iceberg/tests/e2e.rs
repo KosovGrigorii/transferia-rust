@@ -190,7 +190,7 @@ async fn iceberg_sink_and_source_round_trip_through_rest_catalog_and_s3() -> any
                 memory: memory.reserve_transform(bytes),
                 system_columns: SystemColumns::default(),
             }],
-            meta: DeliveryMeta { source_messages: 2 },
+            meta: DeliveryMeta { source_messages: 2, timing: None },
         })
         .await?;
     drop(delivery_tx);

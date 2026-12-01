@@ -293,7 +293,7 @@ async fn ydb_sink_bulk_upserts_arrow_and_replay_replaces_the_same_key() -> anyho
         .send(Delivery {
             id: DeliveryId::new(1),
             outputs: vec![sink_batch(&memory, vec![1, 2], vec!["one", "two"])?],
-            meta: DeliveryMeta { source_messages: 2 },
+            meta: DeliveryMeta { source_messages: 2, timing: None },
         })
         .await?;
     let first = tokio::time::timeout(Duration::from_secs(30), event_rx.recv()).await?;
@@ -308,7 +308,7 @@ async fn ydb_sink_bulk_upserts_arrow_and_replay_replaces_the_same_key() -> anyho
         .send(Delivery {
             id: DeliveryId::new(2),
             outputs: vec![sink_batch(&memory, vec![1], vec!["one-replayed"])?],
-            meta: DeliveryMeta { source_messages: 1 },
+            meta: DeliveryMeta { source_messages: 1, timing: None },
         })
         .await?;
     let second = tokio::time::timeout(Duration::from_secs(30), event_rx.recv()).await?;
@@ -365,7 +365,7 @@ async fn ydb_sink_bulk_upserts_arrow_and_replay_replaces_the_same_key() -> anyho
                 outputs: vec![changelog_sink_batch(
                     &memory, operations, ids, payloads, lsn,
                 )?],
-                meta: DeliveryMeta { source_messages: 3 },
+                meta: DeliveryMeta { source_messages: 3, timing: None },
             })
             .await?;
         assert_eq!(

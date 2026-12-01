@@ -17,6 +17,7 @@ use transferia_core::sink::{
     Delivery, DeliveryId, DeliveryMeta, Sink, SinkBatch, SinkEvent, SinkIo,
 };
 use transferia_delivery_contracts::metrics::SinkCounters;
+use transferia_delivery_contracts::metrics::{observation::*, MetricsRegistry};
 
 use super::super::actor::OpenSearchSink;
 use super::super::bulk::{BulkFailure, BulkTransport};
@@ -33,6 +34,20 @@ struct BlockingTransport {
     started: Notify,
 
     release: Notify,
+}
+
+#[derive(Default)]
+struct Writes(Mutex<Vec<(Outcome, u64)>>);
+impl MetricsObserver for Writes {
+    fn observe(&self, _: &ObservationContext, event: Observation<'_>) -> Result<(), ObservationError> {
+        if let Observation::SinkWriteFinished { inputs, outcome, .. } = event {
+            self.0.lock().unwrap().push((outcome, inputs.iter().map(|input| match input {
+                ObservedInput::Rows(batch) => batch.batch.num_rows() as u64,
+                ObservedInput::DatasetAdmission(_) => 0,
+            }).sum()));
+        }
+        Ok(())
+    }
 }
 
 impl BulkTransport for BlockingTransport {
@@ -246,15 +261,23 @@ async fn encoded_ndjson_is_accounted_until_bulk_completion() {
 
 #[tokio::test]
 async fn actor_projects_system_columns_and_commits_only_after_every_item_succeeds() {
+    for status in [201, 400] {
+    let writes = Arc::new(Writes::default());
+    let registry = MetricsRegistry::with_observer(ObservationHandle::new(writes.clone(), ObservationContext {
+        delivery_id: "delivery".into(), pipeline_index: 0, worker_index: 0,
+        partition_id: Some(0), attempt: 1,
+    }));
+    let counters = Arc::new(SinkCounters::new());
+    registry.register_sink(0, counters.clone());
     let transport = Arc::new(FakeTransport {
         payloads: Mutex::new(Vec::new()),
-        responses: Mutex::new(VecDeque::from([vec![201], vec![201]])),
+        responses: Mutex::new(VecDeque::from([vec![201], vec![status]])),
     });
     let memory = PipelineMemory::new(1024 * 1024);
     let sink = OpenSearchSink::new(
-        config(),
+        Arc::new(OpenSearchSinkConfig { bulk_concurrency: 1, ..(*config()).clone() }),
         transport.clone(),
-        Arc::new(SinkCounters::new()),
+        counters,
         discovery(),
         0,
     );
@@ -270,18 +293,14 @@ async fn actor_projects_system_columns_and_commits_only_after_every_item_succeed
         .send(Delivery {
             id: DeliveryId::new(1),
             outputs: vec![sink_batch(&memory, vec![1, 2])],
-            meta: DeliveryMeta { source_messages: 2 },
+            meta: DeliveryMeta { source_messages: 2, timing: None },
         })
         .await
         .unwrap();
-    assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
-            .await
-            .unwrap(),
-        Some(SinkEvent::CommittedThrough(DeliveryId::new(1)))
-    );
     drop(delivery_tx);
-    task.await.unwrap().unwrap();
+    assert_eq!(task.await.unwrap().is_ok(), status == 201);
+    assert_eq!(event_rx.recv().await, (status == 201).then_some(SinkEvent::CommittedThrough(DeliveryId::new(1)))) ;
+    assert_eq!(*writes.0.lock().unwrap(), vec![(if status == 201 { Outcome::Succeeded } else { Outcome::Failed }, 2)]);
     let payloads = transport.payloads.lock().unwrap();
     let combined = payloads
         .iter()
@@ -292,6 +311,7 @@ async fn actor_projects_system_columns_and_commits_only_after_every_item_succeed
     assert!(!text.contains("secret-topic"));
     assert!(!text.contains(SystemColumnKind::Topic.default_name()));
     assert!(text.contains("\"payload\":\"value\""));
+    }
 }
 
 #[tokio::test]

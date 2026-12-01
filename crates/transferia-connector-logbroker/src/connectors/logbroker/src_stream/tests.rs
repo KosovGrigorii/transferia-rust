@@ -459,6 +459,7 @@ fn commit_request_groups_multiple_dynamic_partition_sessions() -> anyhow::Result
         ),
     ]);
     let marker = CommitMarker::new(YdbTopicCommitMarker {
+        payload_bytes: None,
         partitions: vec![
             PartitionCommitMarker {
                 topic_path: Arc::clone(&topic),

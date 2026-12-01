@@ -74,6 +74,14 @@ impl ClickHouseSource {
     fn output(&mut self, batch: &RecordBatch) -> anyhow::Result<SourceBatch> {
         let batch = normalize_snapshot_schema_with_plans(batch, &self.table, &self.column_plans)?;
         validate_snapshot_schema(&batch, &self.table)?;
+        if self.counters.observer().is_enabled() {
+            self.counters.observer().record(
+                crate::metrics::observation::Observation::SourceDecodedRows {
+                    batch: &batch,
+                    schema: &self.table.schema,
+                },
+            );
+        }
         let rows = batch.num_rows();
         let rows_i64 = i64::try_from(rows)?;
         let base = batch.num_columns();
@@ -151,6 +159,14 @@ impl ClickHouseSource {
             .checked_add(rows_i64)
             .ok_or_else(|| anyhow::anyhow!("ClickHouse source offset overflow"))?;
         self.counters.add_records(rows as u64);
+        self.counters
+            .observer()
+            .record(crate::metrics::observation::Observation::SourceItems {
+                counts: crate::metrics::observation::ItemCounts {
+                    rows: rows as u64,
+                    dataset_admissions: 0,
+                },
+            });
         Ok(SourceBatch::Typed {
             tables: vec![TableData::new(
                 Arc::from(self.table.config.name.as_str()),

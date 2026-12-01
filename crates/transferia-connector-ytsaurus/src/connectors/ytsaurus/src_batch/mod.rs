@@ -49,6 +49,7 @@ use transferia_delivery_contracts::semantics::{
 use transferia_registry::{SourceBuildContext, SourceConnector, SourceDiscoveryContext};
 
 type ResponseStream = Pin<Box<dyn Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>;
+mod row_size;
 enum YTsaurusReadStream {
     Http(ResponseStream),
     Native(NativePipelinedReadStream),
@@ -540,6 +541,33 @@ impl SourceConnector for YTsaurusSourceConnector {
             let counters = self.counters(partition_id);
             self.metrics
                 .register_source(partition_id, Arc::clone(&counters));
+            counters
+                .observer()
+                .record(crate::metrics::observation::Observation::SourceItems {
+                    counts: crate::metrics::observation::ItemCounts::default(),
+                });
+            if counters.observer().is_enabled() {
+                match self
+                    .client
+                    .get_json(&super::attribute_path(&table.config.path, "row_count"))
+                    .await
+                {
+                    Ok(value) => {
+                        if let Some(rows) = value.as_u64() {
+                            counters.observer().record(
+                                crate::metrics::observation::Observation::SnapshotEstimate {
+                                    table: &table.dataset_name,
+                                    namespace: None,
+                                    estimate: crate::metrics::observation::RowEstimate::Exact(rows),
+                                },
+                            );
+                        } else {
+                            tracing::warn!("source row estimate metadata is unavailable");
+                        }
+                    }
+                    Err(_) => tracing::warn!("source row estimate metadata request failed"),
+                }
+            }
             let benchmark_discard = self
                 .config
                 .benchmark_discard
@@ -581,7 +609,20 @@ impl SourceConnector for YTsaurusSourceConnector {
                     .map_err(DataPlaneFailure::into_source)?,
             };
             let yt_wire_decoder = YtWireDecoder::new(&table.schema);
+            let row_size_estimator =
+                if counters.observer().is_enabled() && benchmark_discard.is_none() {
+                    match row_size::RowSizeEstimator::new(&table.schema) {
+                        Ok(estimator) => Some(estimator),
+                        Err(error) => {
+                            counters.observer().report_error(error);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
             Ok(Box::new(YTsaurusSource {
+                row_size_estimator,
                 table,
                 dataset_name,
                 expected_arrow_schema,
@@ -611,6 +652,7 @@ impl SourceConnector for YTsaurusSourceConnector {
                 consecutive_stream_failures: 0,
                 offset: 0,
                 table_offset: 0,
+                acknowledged_rows: 0,
                 finished: false,
                 counters,
             }) as Box<dyn Source>)
@@ -634,6 +676,7 @@ impl SourceConnector for YTsaurusSourceConnector {
 }
 
 struct YTsaurusSource {
+    row_size_estimator: Option<row_size::RowSizeEstimator>,
     table: DiscoveredTable,
     dataset_name: Arc<str>,
     expected_arrow_schema: Arc<Schema>,
@@ -663,6 +706,7 @@ struct YTsaurusSource {
     consecutive_stream_failures: usize,
     offset: i64,
     table_offset: i64,
+    acknowledged_rows: u64,
     finished: bool,
     counters: Arc<SourceCounters>,
 }
@@ -1075,6 +1119,17 @@ impl YTsaurusSource {
 
     async fn output_batch(&mut self, batch: RecordBatch) -> anyhow::Result<SourceBatch> {
         let rows = batch.num_rows();
+        if let Some(estimator) = &self.row_size_estimator {
+            match estimator.estimate(&batch) {
+                Ok(bytes) => self.counters.observer().record(
+                    crate::metrics::observation::Observation::SourceBytes {
+                        kind: crate::metrics::observation::SourceByteKind::EstimatedRawRows,
+                        bytes,
+                    },
+                ),
+                Err(error) => self.counters.observer().report_error(error),
+            }
+        }
         let len_i64 = i64::try_from(rows)?;
         let batch =
             if self.source_has_system_columns {
@@ -1344,9 +1399,32 @@ impl Source for YTsaurusSource {
 
     fn commit_offsets<'a>(
         &'a mut self,
-        _markers: &'a [CommitMarker],
+        markers: &'a [CommitMarker],
     ) -> BoxFuture<'a, transferia_core::failure::DataPlaneResult<()>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if self.counters.observer().is_enabled() {
+                if let Some(rows) = markers
+                    .iter()
+                    .filter_map(|marker| {
+                        marker
+                            .value::<i64>()
+                            .ok()
+                            .and_then(|value| u64::try_from(*value).ok())
+                    })
+                    .max()
+                {
+                    self.counters.observer().record(
+                        crate::metrics::observation::Observation::SnapshotRowsCompleted {
+                            table: &self.dataset_name,
+                            namespace: None,
+                            rows: rows.saturating_sub(self.acknowledged_rows),
+                        },
+                    );
+                    self.acknowledged_rows = self.acknowledged_rows.max(rows);
+                }
+            }
+            Ok(())
+        })
     }
 }
 

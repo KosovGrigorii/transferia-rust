@@ -299,6 +299,7 @@ async fn changelog_delivery(
             ]),
         }],
         meta: DeliveryMeta {
+            timing: None,
             source_messages: rows as u64,
         },
     })
@@ -701,7 +702,7 @@ async fn postgres_source_without_primary_key_reaches_clickhouse_and_s3_and_binar
                 memory: memory.reserve_transform(bytes),
                 system_columns: SystemColumns::default(),
             }],
-            meta: DeliveryMeta { source_messages: 1 },
+            meta: DeliveryMeta { source_messages: 1, timing: None },
         },
     )
     .await?;

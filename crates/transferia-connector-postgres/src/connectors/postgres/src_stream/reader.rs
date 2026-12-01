@@ -65,6 +65,7 @@ pub struct PostgresReplicationSource {
     counters: Arc<SourceCounters>,
     cancellation: CancellationToken,
     slot_tracker: ReplicationSlotTracker,
+    statistics: Option<super::statistics::StatisticsTask>,
 }
 
 struct QueuedBatch {
@@ -147,7 +148,21 @@ impl PostgresReplicationSource {
             counters,
             cancellation,
             slot_tracker,
+            statistics: None,
         })
+    }
+
+    pub(crate) fn observe_statistics(
+        mut self,
+        connection: crate::connectors::postgres::common::PostgresConnectionConfig,
+    ) -> Self {
+        self.statistics = super::statistics::StatisticsTask::start(
+            connection,
+            self.slot.clone(),
+            self.counters.observer().clone(),
+            &self.cancellation,
+        );
+        self
     }
 
     async fn refill(&mut self) -> anyhow::Result<()> {
@@ -210,6 +225,12 @@ impl PostgresReplicationSource {
             LogicalDecoder::Pgoutput { .. } => {
                 for row in rows {
                     let data: Vec<u8> = row.get(2);
+                    self.counters.observer().record(
+                        crate::metrics::observation::Observation::SourceBytes {
+                            kind: crate::metrics::observation::SourceByteKind::TransportPayload,
+                            bytes: data.len() as u64,
+                        },
+                    );
                     let decoded = self
                         .pgoutput
                         .decode(&data)
@@ -231,6 +252,12 @@ impl PostgresReplicationSource {
             LogicalDecoder::Wal2Json => {
                 for row in rows {
                     let data: Vec<u8> = row.get(2);
+                    self.counters.observer().record(
+                        crate::metrics::observation::Observation::SourceBytes {
+                            kind: crate::metrics::observation::SourceByteKind::TransportPayload,
+                            bytes: data.len() as u64,
+                        },
+                    );
                     let transaction =
                         wal2json::decode(&data).map_err(replication_contract_violation)?;
                     let events = transaction
@@ -303,6 +330,14 @@ impl PostgresReplicationSource {
             tables.push(events_to_table_data(table, &self.database, &events)?);
         }
         self.last_peek_lsn = self.last_peek_lsn.max(lsn);
+        self.counters
+            .observer()
+            .record(crate::metrics::observation::Observation::SourceItems {
+                counts: crate::metrics::observation::ItemCounts {
+                    rows: row_count,
+                    dataset_admissions: 0,
+                },
+            });
         self.pending.push_back(QueuedBatch {
             tables,
             rows: row_count,
@@ -510,6 +545,14 @@ pub(super) fn normalize_wal2json_event(
 }
 
 impl Source for PostgresReplicationSource {
+    fn shutdown(&mut self) -> BoxFuture<'_, transferia_core::failure::DataPlaneResult<()>> {
+        Box::pin(async move {
+            if let Some(statistics) = self.statistics.take() {
+                statistics.shutdown().await;
+            }
+            Ok(())
+        })
+    }
     fn read_batch(
         &mut self,
     ) -> BoxFuture<'_, transferia_core::failure::DataPlaneResult<SourceBatch>> {
@@ -944,8 +987,15 @@ fn logical_array(
                 .collect::<anyhow::Result<Vec<_>>>()?,
         )) as ArrayRef,
         DataType::Decimal128(precision, scale) => {
-            let values = events.iter().map(|event| parse_text(event_value(event, index, projection))?
-                .map(|value| crate::connectors::postgres::numeric::parse(value, *precision, *scale)).transpose())
+            let values = events
+                .iter()
+                .map(|event| {
+                    parse_text(event_value(event, index, projection))?
+                        .map(|value| {
+                            crate::connectors::postgres::numeric::parse(value, *precision, *scale)
+                        })
+                        .transpose()
+                })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             Arc::new(Decimal128Array::from(values).with_precision_and_scale(*precision, *scale)?) as ArrayRef
         }

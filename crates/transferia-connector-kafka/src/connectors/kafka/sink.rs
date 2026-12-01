@@ -20,6 +20,39 @@ pub(super) struct KafkaSink {
     discovery: Arc<DeliveryDiscovery>,
 }
 
+struct AcceptedGroup {
+    namespace: Option<Arc<str>>,
+    table: Arc<str>,
+    remaining: usize,
+    messages: usize,
+}
+
+fn acknowledge_group(
+    groups: &mut Option<Vec<AcceptedGroup>>,
+    id: usize,
+    observer: &crate::metrics::observation::ObservationHandle,
+) {
+    let Some(groups) = groups else {
+        return;
+    };
+    let Some(group) = groups.get_mut(id) else {
+        observer.report_error(crate::metrics::observation::ObservationError::InvalidMeasurement);
+        return;
+    };
+    let Some(remaining) = group.remaining.checked_sub(1) else {
+        observer.report_error(crate::metrics::observation::ObservationError::InvalidMeasurement);
+        return;
+    };
+    group.remaining = remaining;
+    if remaining == 0 {
+        observer.record(crate::metrics::observation::Observation::SinkRowsAccepted {
+            namespace: group.namespace.as_deref(),
+            table: &group.table,
+            rows: group.messages as u64,
+        });
+    }
+}
+
 impl KafkaSink {
     pub(super) fn new(
         config: Arc<KafkaSinkConfig>,
@@ -37,6 +70,7 @@ impl KafkaSink {
     }
 
     async fn write(&mut self, delivery: &Delivery) -> anyhow::Result<()> {
+        let observation = self.counters.observer().write_deliveries([delivery]);
         let serialized = self
             .serializer
             .serialize(
@@ -49,7 +83,24 @@ impl KafkaSink {
         let payload_bytes = serialized.payload_bytes()?;
         let timeout = super::config::timeout(self.config.request_timeout_ms);
         let mut pending = FuturesUnordered::new();
+        let mut groups = self
+            .counters
+            .observer()
+            .is_enabled()
+            .then(Vec::<AcceptedGroup>::new);
         for batch in serialized.batches {
+            let group_id = if let Some(groups) = &mut groups {
+                let id = groups.len();
+                groups.push(AcceptedGroup {
+                    namespace: batch.namespace.clone(),
+                    table: batch.table.clone(),
+                    remaining: batch.messages.len(),
+                    messages: batch.messages.len(),
+                });
+                id
+            } else {
+                0
+            };
             let topic: Arc<str> = self.config.topic.topic_for_table(&batch.table).into();
             for message in batch.messages {
                 let producer = self.producer.clone();
@@ -70,17 +121,20 @@ impl KafkaSink {
                         .send(record, timeout)
                         .await
                         .map_err(|(error, _)| anyhow::anyhow!("Kafka delivery failed: {error}"))?;
-                    Ok::<(), anyhow::Error>(())
+                    Ok::<usize, anyhow::Error>(group_id)
                 });
                 if pending.len() >= self.config.max_in_flight {
-                    pending.next().await.transpose()?;
+                    if let Some(group) = pending.next().await.transpose()? {
+                        acknowledge_group(&mut groups, group, self.counters.observer());
+                    }
                 }
             }
         }
         while let Some(result) = pending.next().await {
-            result?;
+            acknowledge_group(&mut groups, result?, self.counters.observer());
         }
         self.counters.add_rows(serialized.source_rows);
+        observation.finish(crate::metrics::observation::Outcome::Succeeded);
         self.counters.add_bytes(payload_bytes);
         self.counters.add_flush();
         Ok(())

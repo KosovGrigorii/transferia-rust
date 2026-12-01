@@ -5,6 +5,27 @@ use std::sync::{
 };
 use transferia_core::delivery::UpdatePolicy;
 use transferia_core::{DatasetRole, DatasetSchema, DeliveryDiscovery};
+use transferia_delivery_contracts::metrics::observation::*;
+
+#[derive(Default)]
+struct AdmissionEvents(std::sync::Mutex<Vec<(usize, Outcome)>>);
+impl MetricsObserver for AdmissionEvents {
+    fn observe(&self, _: &ObservationContext, event: Observation<'_>) -> Result<(), ObservationError> {
+        if let Observation::SinkWriteFinished { inputs, outcome, .. } = event {
+            let controls = inputs.iter().filter(|input| matches!(input, ObservedInput::DatasetAdmission(_))).count();
+            self.0.lock().unwrap().push((controls, outcome));
+        }
+        Ok(())
+    }
+}
+impl AdmissionEvents {
+    fn handle(self: &Arc<Self>) -> ObservationHandle {
+        ObservationHandle::new(self.clone(), ObservationContext {
+            delivery_id: "delivery".into(), pipeline_index: 0, worker_index: 0,
+            partition_id: Some(0), attempt: 1,
+        })
+    }
+}
 
 fn dataset() -> DiscoveredDataset {
     DiscoveredDataset {
@@ -40,11 +61,15 @@ impl Sink for Actor {
 }
 
 struct Admission {
+    observer: ObservationHandle,
     old_drained: Arc<AtomicBool>,
     entered: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
 impl DatasetAdmission for Option<Admission> {
+    fn observer(&self) -> ObservationHandle {
+        self.as_ref().unwrap().observer.clone()
+    }
     fn pending_datasets(&self, _: &Delivery) -> DataPlaneResult<Vec<DiscoveredDataset>> { Ok(vec![]) }
     fn prepare(&mut self, _: DiscoveredDataset, _: DatasetStage) -> BoxFuture<'_, DataPlaneResult<Arc<DeliveryDiscovery>>> {
         let admission = self.take().unwrap();
@@ -66,6 +91,7 @@ impl DatasetAdmission for Option<Admission> {
 
 #[tokio::test]
 async fn admission_drains_session_without_recreating_sink_or_acknowledging_before_preparation() {
+    let observations = Arc::new(AdmissionEvents::default());
     let drained = Arc::new(AtomicBool::new(false));
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -74,6 +100,7 @@ async fn admission_drains_session_without_recreating_sink_or_acknowledging_befor
     let task = tokio::spawn(run(
         Box::new(Actor(drained.clone())),
         Box::new(Some(Admission {
+            observer: observations.handle(),
             old_drained: drained,
             entered: entered_tx,
             release: release_rx,
@@ -87,17 +114,20 @@ async fn admission_drains_session_without_recreating_sink_or_acknowledging_befor
         .send(SinkInput::Dataset {
             id: DeliveryId::new(1),
             dataset: dataset(),
+            timing: None,
         })
         .await
         .unwrap();
     entered_rx.await.unwrap();
     assert!(events_rx.try_recv().is_err());
+    assert!(observations.0.lock().unwrap().is_empty());
     release_tx.send(()).unwrap();
     assert!(
         matches!(events_rx.recv().await, Some(SinkEvent::CommittedThrough(id)) if id == DeliveryId::new(1))
     );
     drop(input_tx);
     task.await.unwrap().unwrap();
+    assert_eq!(*observations.0.lock().unwrap(), vec![(1, Outcome::Succeeded)]);
 }
 
 struct BarrierSource {
@@ -166,8 +196,9 @@ async fn reader_does_not_fetch_first_rows_before_durable_schema_commit() {
     assert!(committed.load(Ordering::SeqCst));
 }
 
-struct FailedAdmission;
+struct FailedAdmission(ObservationHandle);
 impl DatasetAdmission for FailedAdmission {
+    fn observer(&self) -> ObservationHandle { self.0.clone() }
     fn pending_datasets(&self, _: &Delivery) -> DataPlaneResult<Vec<DiscoveredDataset>> { Ok(vec![]) }
     fn prepare(&mut self, _: DiscoveredDataset, _: DatasetStage) -> BoxFuture<'_, DataPlaneResult<Arc<DeliveryDiscovery>>> {
         Box::pin(async { Err(DataPlaneFailure::fatal(anyhow::anyhow!("schema rejected"))) })
@@ -176,19 +207,21 @@ impl DatasetAdmission for FailedAdmission {
 
 #[tokio::test]
 async fn rejected_schema_never_acknowledges_create() {
+    let observations = Arc::new(AdmissionEvents::default());
     let (input_tx, input_rx) = mpsc::channel(2);
     let (events_tx, mut events_rx) = mpsc::channel(2);
     input_tx
         .send(SinkInput::Dataset {
             id: DeliveryId::new(1),
             dataset: dataset(),
+            timing: None,
         })
         .await
         .unwrap();
     drop(input_tx);
     let result = run(
         Box::new(Actor(Arc::new(AtomicBool::new(false)))),
-        Box::new(FailedAdmission),
+        Box::new(FailedAdmission(observations.handle())),
         input_rx,
         events_tx,
         PipelineMemory::new(1024),
@@ -197,10 +230,12 @@ async fn rejected_schema_never_acknowledges_create() {
     .await;
     assert!(result.is_err());
     assert!(events_rx.recv().await.is_none());
+    assert_eq!(*observations.0.lock().unwrap(), vec![(1, Outcome::Failed)]);
 }
 
 #[tokio::test]
 async fn cancellation_during_preparation_never_acknowledges_create() {
+    let observations = Arc::new(AdmissionEvents::default());
     let drained = Arc::new(AtomicBool::new(false));
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -210,6 +245,7 @@ async fn cancellation_during_preparation_never_acknowledges_create() {
     let task = tokio::spawn(run(
         Box::new(Actor(drained.clone())),
         Box::new(Some(Admission {
+            observer: observations.handle(),
             old_drained: drained,
             entered: entered_tx,
             release: release_rx,
@@ -223,6 +259,7 @@ async fn cancellation_during_preparation_never_acknowledges_create() {
         .send(SinkInput::Dataset {
             id: DeliveryId::new(1),
             dataset: dataset(),
+            timing: None,
         })
         .await
         .unwrap();
@@ -231,6 +268,7 @@ async fn cancellation_during_preparation_never_acknowledges_create() {
     release_tx.send(()).unwrap();
     task.await.unwrap().unwrap();
     assert!(events_rx.recv().await.is_none());
+    assert_eq!(*observations.0.lock().unwrap(), vec![(1, Outcome::Cancelled)]);
 }
 
 struct PersistentActor {
@@ -290,7 +328,7 @@ async fn schema_admission_preserves_the_same_sink_instance_and_state() {
             id: DeliveryId::new(id), outputs: vec![], meta: Default::default(),
         })).await.unwrap();
         if id == 0 {
-            input_tx.send(SinkInput::Dataset { id: DeliveryId::new(1), dataset: dataset() }).await.unwrap();
+            input_tx.send(SinkInput::Dataset { id: DeliveryId::new(1), dataset: dataset(), timing: None }).await.unwrap();
         }
     }
     drop(input_tx);

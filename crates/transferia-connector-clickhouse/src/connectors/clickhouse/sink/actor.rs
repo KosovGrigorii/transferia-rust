@@ -46,6 +46,41 @@ struct ActiveInsert {
     batches: Vec<BufferedBatch>,
 }
 
+struct AcceptedLogicalInput {
+    remaining: usize,
+    inserts_updates: u128,
+}
+
+struct LogicalWrite {
+    remaining: usize,
+    observer: crate::metrics::observation::ObservationHandle,
+    inputs: Vec<crate::metrics::observation::BatchMetadata>,
+    started: Option<crate::metrics::observation::ObservationTime>,
+    timing: Option<Arc<transferia_core::DeliveryTiming>>,
+}
+
+impl LogicalWrite {
+    fn finish(mut self, outcome: crate::metrics::observation::Outcome) {
+        self.record(outcome);
+    }
+    fn record(&mut self, outcome: crate::metrics::observation::Outcome) {
+        if self.started.is_some() {
+            let inputs = self
+                .inputs
+                .iter()
+                .map(|input| crate::metrics::observation::ObservedInput::Rows(input.view()))
+                .collect::<Vec<_>>();
+            self.observer
+                .finish_write(&inputs, self.started.take(), outcome, self.timing.as_deref());
+        }
+    }
+}
+impl Drop for LogicalWrite {
+    fn drop(&mut self) {
+        self.record(crate::metrics::observation::Outcome::Failed);
+    }
+}
+
 pub struct ClickHouseSink {
     transport: Arc<dyn InsertTransport>,
     config: ClickHouseSinkConfig,
@@ -54,6 +89,8 @@ pub struct ClickHouseSink {
     progress: DeliveryTracker,
     partition_retry_seed: u64,
     discovery: Arc<DeliveryDiscovery>,
+    accepted_inputs: Option<HashMap<(DeliveryId, Arc<str>), AcceptedLogicalInput>>,
+    logical_writes: Option<HashMap<DeliveryId, LogicalWrite>>,
 }
 
 impl ClickHouseSink {
@@ -93,6 +130,8 @@ impl ClickHouseSink {
         _keep_system_columns: bool,
         discovery: Arc<DeliveryDiscovery>,
     ) -> Self {
+        let accepted_inputs = counters.observer().is_enabled().then(HashMap::new);
+        let logical_writes = counters.observer().is_enabled().then(HashMap::new);
         Self {
             transport,
             config,
@@ -101,16 +140,33 @@ impl ClickHouseSink {
             progress: DeliveryTracker::new(),
             partition_retry_seed: stable_retry_seed(&partition_id.to_le_bytes()),
             discovery,
+            accepted_inputs,
+            logical_writes,
         }
     }
 
     async fn accept(&mut self, delivery: Delivery) -> anyhow::Result<()> {
+        let mut logical = self.counters.observer().is_enabled().then(|| LogicalWrite {
+            remaining: 0,
+            observer: self.counters.observer().clone(),
+            inputs: Vec::new(),
+            started: self.counters.observer().start_write(),
+            timing: delivery.meta.timing.clone(),
+        });
         // Defend the sink boundary even after successful startup discovery:
         // validate the complete delivery before mutating progress or buffers.
         for batch in &delivery.outputs {
             self.config
                 .validate_batch(&self.discovery, batch)
                 .map_err(DataPlaneFailure::fatal)?;
+        }
+
+        if let Some(logical) = &mut logical {
+            logical.inputs = delivery
+                .outputs
+                .iter()
+                .filter_map(|output| self.counters.observer().capture(output))
+                .collect();
         }
 
         let mut prepared = Vec::new();
@@ -120,6 +176,26 @@ impl ClickHouseSink {
             }
             let table = Arc::clone(&output.table);
             let projected = project_sink_batch(&self.discovery, &output)?;
+            let inserts_updates = if self.accepted_inputs.is_some() {
+                match &projected {
+                    ProjectedSinkBatch::AppendOnly(batch) => batch.num_rows() as u128,
+                    ProjectedSinkBatch::Changelog(changelog) => changelog
+                        .operations()
+                        .iter()
+                        .filter(|operation| {
+                            matches!(
+                                operation,
+                                transferia_core::ChangeOperation::Create
+                                    | transferia_core::ChangeOperation::SnapshotRead
+                                    | transferia_core::ChangeOperation::Update
+                            )
+                        })
+                        .count()
+                        as u128,
+                }
+            } else {
+                0
+            };
             let memory = Arc::new(output.memory);
             let batches = match projected {
                 ProjectedSinkBatch::AppendOnly(batch) => vec![batch],
@@ -133,10 +209,25 @@ impl ClickHouseSink {
                     .await?
                 }
             };
+            let first_prepared = prepared.len();
             for batch in batches.into_iter().filter(|batch| batch.num_rows() > 0) {
                 let rows = batch.num_rows();
                 let bytes = batch.get_array_memory_size();
                 prepared.push((Arc::clone(&table), batch, rows, bytes, Arc::clone(&memory)));
+            }
+            let remaining = prepared.len() - first_prepared;
+            if remaining > 0 {
+                if let Some(accepted) = &mut self.accepted_inputs {
+                    let entry =
+                        accepted
+                            .entry((delivery.id, table))
+                            .or_insert(AcceptedLogicalInput {
+                                remaining: 0,
+                                inserts_updates: 0,
+                            });
+                    entry.remaining += remaining;
+                    entry.inserts_updates += inserts_updates;
+                }
             }
         }
         let remaining_outputs = prepared.len();
@@ -144,7 +235,16 @@ impl ClickHouseSink {
             delivery.id,
             remaining_outputs,
             delivery.meta.source_messages,
+            None,
         )?;
+        if let Some(mut logical) = logical {
+            logical.remaining = remaining_outputs;
+            if remaining_outputs == 0 {
+                logical.finish(crate::metrics::observation::Outcome::Succeeded);
+            } else if let Some(writes) = &mut self.logical_writes {
+                writes.insert(delivery.id, logical);
+            }
+        }
         for (table, batch, rows, bytes, memory) in prepared {
             let buffer = self
                 .buffers
@@ -313,6 +413,60 @@ impl ClickHouseSink {
     fn complete_insert(&mut self, active: ActiveInsert) -> anyhow::Result<()> {
         for buffered in active.batches {
             self.progress.complete(buffered.delivery_id, 1)?;
+            if let Some(writes) = &mut self.logical_writes {
+                let complete = if let Some(write) = writes.get_mut(&buffered.delivery_id) {
+                    if let Some(remaining) = write.remaining.checked_sub(1) {
+                        write.remaining = remaining;
+                        remaining == 0
+                    } else {
+                        self.counters.observer().report_error(
+                            crate::metrics::observation::ObservationError::InvalidMeasurement,
+                        );
+                        false
+                    }
+                } else {
+                    self.counters.observer().report_error(
+                        crate::metrics::observation::ObservationError::InvalidMeasurement,
+                    );
+                    false
+                };
+                if complete {
+                    if let Some(write) = writes.remove(&buffered.delivery_id) {
+                        write.finish(crate::metrics::observation::Outcome::Succeeded);
+                    }
+                }
+            }
+            if let Some(accepted) = &mut self.accepted_inputs {
+                let key = (buffered.delivery_id, active.table.clone());
+                let completed = if let Some(input) = accepted.get_mut(&key) {
+                    if let Some(remaining) = input.remaining.checked_sub(1) {
+                        input.remaining = remaining;
+                        remaining == 0
+                    } else {
+                        self.counters.observer().report_error(
+                            crate::metrics::observation::ObservationError::InvalidMeasurement,
+                        );
+                        false
+                    }
+                } else {
+                    self.counters.observer().report_error(
+                        crate::metrics::observation::ObservationError::InvalidMeasurement,
+                    );
+                    false
+                };
+                if completed {
+                    if let Some(input) = accepted.remove(&key) {
+                        if input.inserts_updates > 0 {
+                            match u64::try_from(input.inserts_updates) {
+                                Ok(rows) => self.counters.observer().record(crate::metrics::observation::Observation::SinkRowsAccepted {
+                                    namespace: Some(&self.config.database), table: &active.table, rows,
+                                }),
+                                Err(_) => self.counters.observer().report_error(crate::metrics::observation::ObservationError::InvalidMeasurement),
+                            }
+                        }
+                    }
+                }
+            }
             drop(buffered);
         }
         tracing::debug!(rows = active.rows, bytes = active.bytes, table = %active.table, "ClickHouse INSERT completed");
@@ -837,9 +991,24 @@ impl Sink for ClickHouseSink {
         io: SinkIo,
     ) -> BoxFuture<'_, transferia_core::failure::DataPlaneResult<()>> {
         Box::pin(async move {
-            self.run_actor(io)
-                .await
-                .map_err(DataPlaneFailure::retryable_or_passthrough)
+            let cancellation = io.cancellation.clone();
+            let result = self.run_actor(io).await;
+            if result.is_err() || cancellation.is_cancelled() {
+                let outcome = if cancellation.is_cancelled() {
+                    crate::metrics::observation::Outcome::Cancelled
+                } else {
+                    crate::metrics::observation::Outcome::Failed
+                };
+                if let Some(writes) = &mut self.logical_writes {
+                    for (_, write) in writes.drain() {
+                        write.finish(outcome);
+                    }
+                }
+                if let Some(accepted) = &mut self.accepted_inputs {
+                    accepted.clear();
+                }
+            }
+            result.map_err(DataPlaneFailure::retryable_or_passthrough)
         })
     }
 }

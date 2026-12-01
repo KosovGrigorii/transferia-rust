@@ -21,7 +21,7 @@ async fn acknowledges_marker_only_delivery() -> anyhow::Result<()> {
         .send(Delivery {
             id: DeliveryId::new(7),
             outputs: Vec::new(),
-            meta: DeliveryMeta { source_messages: 3 },
+            meta: DeliveryMeta { source_messages: 3, timing: None },
         })
         .await?;
     assert_eq!(

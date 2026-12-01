@@ -887,6 +887,7 @@ pub trait TransferiaExtension: Send + Sync {
 
 pub struct TransferiaBuilder {
     extensions: Vec<Arc<dyn TransferiaExtension>>,
+    metrics_observer: Option<Arc<dyn crate::metrics::observation::MetricsObserver>>,
 }
 
 impl TransferiaBuilder {
@@ -894,12 +895,22 @@ impl TransferiaBuilder {
     pub const fn new() -> Self {
         Self {
             extensions: Vec::new(),
+            metrics_observer: None,
         }
     }
 
     #[must_use]
     pub fn with_extension(mut self, extension: Arc<dyn TransferiaExtension>) -> Self {
         self.extensions.push(extension);
+        self
+    }
+
+    #[must_use]
+    pub fn with_metrics_observer(
+        mut self,
+        observer: Arc<dyn crate::metrics::observation::MetricsObserver>,
+    ) -> Self {
+        self.metrics_observer = Some(observer);
         self
     }
 
@@ -938,6 +949,7 @@ impl TransferiaBuilder {
                 definitions: definitions.into(),
                 extension_identities: identities.into(),
                 fingerprint: Arc::from(composition_fingerprint),
+                metrics_observer: self.metrics_observer,
             }),
         })
     }
@@ -955,6 +967,8 @@ pub struct Transferia {
 }
 
 pub struct CompiledComposition {
+    metrics_observer: Option<Arc<dyn crate::metrics::observation::MetricsObserver>>,
+
     registry: ExtensionRegistry,
 
     definitions: Arc<[crate::connectors::catalog::ConnectorDefinition]>,
@@ -997,6 +1011,10 @@ impl Transferia {
 }
 
 impl transferia_registry::Composition for Transferia {
+    fn metrics_observer(&self) -> Option<Arc<dyn crate::metrics::observation::MetricsObserver>> {
+        self.composition.metrics_observer.clone()
+    }
+
     fn fingerprint(&self) -> &str {
         self.composition_fingerprint()
     }

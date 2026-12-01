@@ -28,6 +28,8 @@ use transferia_core::sink::{
     Delivery, DeliveryId, DeliveryMeta, Sink, SinkBatch, SinkEvent, SinkIo,
 };
 
+mod observation;
+
 #[derive(Clone, Copy)]
 enum Plan {
     Success,
@@ -258,7 +260,7 @@ fn delivery(memory: &PipelineMemory, id: u64, tables: &[&str]) -> Delivery {
     Delivery {
         id: DeliveryId::new(id),
         outputs,
-        meta: DeliveryMeta { source_messages: 1 },
+        meta: DeliveryMeta { source_messages: 1, timing: None },
     }
 }
 
@@ -634,7 +636,7 @@ fn changelog_delivery(id: u64, batch: SinkBatch) -> Delivery {
     Delivery {
         id: DeliveryId::new(id),
         outputs: vec![batch],
-        meta: DeliveryMeta { source_messages: 1 },
+        meta: DeliveryMeta { source_messages: 1, timing: None },
     }
 }
 
@@ -1368,7 +1370,7 @@ async fn empty_delivery_commits_without_insert() {
     tx.send(Delivery {
         id: DeliveryId::new(1),
         outputs: Vec::new(),
-        meta: DeliveryMeta { source_messages: 1 },
+        meta: DeliveryMeta { source_messages: 1, timing: None },
     })
     .await
     .unwrap();

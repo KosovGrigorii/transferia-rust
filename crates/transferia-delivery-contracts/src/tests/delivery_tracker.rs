@@ -3,8 +3,8 @@ use super::*;
 #[test]
 fn commits_only_the_contiguous_completed_prefix() -> anyhow::Result<()> {
     let mut tracker = DeliveryTracker::new();
-    tracker.accept(DeliveryId::new(1), 2, 3)?;
-    tracker.accept(DeliveryId::new(2), 1, 5)?;
+    tracker.accept(DeliveryId::new(1), 2, 3, None)?;
+    tracker.accept(DeliveryId::new(2), 1, 5, None)?;
     tracker.complete(DeliveryId::new(2), 1)?;
     assert!(tracker.take_committed().is_none());
 

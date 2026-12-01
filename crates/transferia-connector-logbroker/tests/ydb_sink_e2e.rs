@@ -132,7 +132,7 @@ async fn logbroker_ydb_sink_uses_per_table_identity_without_startup_schemas() ->
                 memory: memory.reserve_transform(bytes),
                 system_columns: SystemColumns::default(),
             }).collect(),
-            meta: DeliveryMeta { source_messages: 2 },
+            meta: DeliveryMeta { source_messages: 2, timing: None },
         })
         .await?;
     drop(delivery_tx);

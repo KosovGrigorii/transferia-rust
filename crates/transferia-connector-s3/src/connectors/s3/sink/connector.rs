@@ -389,7 +389,7 @@ impl SinkConnector for S3SinkConnector {
         if matches!(self.cfg.format, S3OutputFormat::Parquet { .. }) {
             let sink = S3ParquetSink::new(
                 self.cfg.clone(),
-                Arc::clone(&self.uploader),
+                self.uploader.clone(),
                 context.counters,
                 context.partition_id,
                 context.keep_system_columns,

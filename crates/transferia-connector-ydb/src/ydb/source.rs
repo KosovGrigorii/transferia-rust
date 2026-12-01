@@ -667,6 +667,11 @@ impl YdbSource {
     }
 
     fn output(&mut self, batch: &RecordBatch) -> anyhow::Result<SourceBatch> {
+        if self.counters.observer().is_enabled() {
+            self.counters.observer().record(transferia_delivery_contracts::metrics::observation::Observation::SourceDecodedRows {
+                batch, schema: &self.table.schema,
+            });
+        }
         let source_rows = u64::try_from(batch.num_rows())?;
         let decoded_bytes = u64::try_from(batch.get_array_memory_size())?;
         let rows = batch.num_rows();
@@ -699,6 +704,14 @@ impl YdbSource {
             .checked_add(rows_i64)
             .ok_or_else(|| anyhow::anyhow!("YDB source offset overflow"))?;
         self.counters.add_records(source_rows);
+        self.counters.observer().record(
+            transferia_delivery_contracts::metrics::observation::Observation::SourceItems {
+                counts: transferia_delivery_contracts::metrics::observation::ItemCounts {
+                    rows: source_rows,
+                    dataset_admissions: 0,
+                },
+            },
+        );
         self.counters.add_network_decoded_bytes(decoded_bytes);
         Ok(SourceBatch::Typed {
             tables: vec![TableData::new(

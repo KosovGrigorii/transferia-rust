@@ -348,6 +348,13 @@ whose purpose is to crystallize good concepts quickly, not to preserve old APIs.
   the bounded queue and worker, and the `LogRecordEncoder`/`LogSink` ports. It
   depends on no workspace crate and carries no wire format or destination;
   embedders supply both through `transferia_composition::run`.
+- Optional runtime observation contracts live in
+  `transferia-delivery-contracts::metrics::observation`, with neutral process
+  sampling in `metrics::process`. Keep names, aggregation/export policy and
+  deployment configuration in the embedder. Optional per-delivery timing is shared
+  through `core::sink::DeliveryMeta` and cloned `core::source::CommitMarker` values.
+  Callbacks must never change delivery
+  results or acknowledgement order; see `docs/metrics-observation.md`.
 - Shared source configuration, discovery, and mode dispatch live in `source/`.
   Source implementations live in mode-specific `src_batch/`, `src_stream/`, or
   `src_batch_and_stream/` modules. `src_stream/` owns live queue streams and

@@ -14,17 +14,20 @@ use transferia_core::data::table_data::TableData;
 use transferia_core::failure::{DataPlaneFailure, DataPlaneResult};
 use transferia_core::memory::{MemoryReservation, PipelineMemory};
 use transferia_core::sink::{
-    Delivery, DeliveryId, DeliveryMeta, Sink, SinkBatch, SinkEvent, SinkIo,
+    Delivery, DeliveryId, DeliveryMeta, DeliveryTiming, Sink, SinkBatch, SinkEvent, SinkIo,
 };
 use transferia_core::source::{CommitMarker, Source};
+use transferia_delivery_contracts::metrics::observation::{
+    MiddlewareKind, Observation, ObservationError, ObservationHandle, Outcome,
+};
 use transferia_delivery_contracts::metrics::ParseCounters;
 use transferia_delivery_contracts::middleware::Middleware;
 use transferia_delivery_contracts::parser::{ParserFactory, ParserSession};
 
 mod admission;
 mod row_count;
-pub use admission::{DatasetAdmission, DatasetStage};
 use admission::DeliveryOutput;
+pub use admission::{DatasetAdmission, DatasetStage};
 
 pub use row_count::{OutputDatasetRowCount, OutputRowCounts};
 
@@ -35,6 +38,7 @@ const MAX_BACKOFF_MS: u64 = 30_000;
 /// Monotonic source-commit progress shared across retries of one partition.
 #[derive(Default)]
 pub struct PipelineProgress {
+    observation: ObservationHandle,
     committed_groups: AtomicU64,
     finite_source_drained: AtomicBool,
 }
@@ -43,8 +47,17 @@ impl PipelineProgress {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            observation: ObservationHandle::disabled(),
             committed_groups: AtomicU64::new(0),
             finite_source_drained: AtomicBool::new(false),
+        }
+    }
+
+    #[must_use]
+    pub fn with_observer(observation: ObservationHandle) -> Self {
+        Self {
+            observation,
+            ..Self::new()
         }
     }
 
@@ -89,6 +102,15 @@ enum ReadPayload {
 struct CommitEntry {
     id: DeliveryId,
     marker: Option<CommitMarker>,
+    push: Option<AcceptedPush>,
+}
+
+/// Metadata shares the existing outstanding-delivery ledger. No independent
+/// queue or retained batch is introduced. An abandoned entry emits no success.
+struct AcceptedPush {
+    observer: ObservationHandle,
+    timing: Arc<DeliveryTiming>,
+    write_acknowledged: bool,
 }
 
 fn arrow_batch_bytes(batch: &RecordBatch) -> usize {
@@ -99,19 +121,72 @@ fn arrow_batch_bytes(batch: &RecordBatch) -> usize {
         .sum()
 }
 
-const fn delivery_meta(source_messages: u64) -> DeliveryMeta {
-    DeliveryMeta { source_messages }
-}
-
 async fn apply_middlewares(
     mut data: TableData,
     middlewares: &[Box<dyn Middleware>],
+    observation: &ObservationHandle,
+    timing: Option<&DeliveryTiming>,
 ) -> anyhow::Result<TableData> {
     if data.is_dlq {
         return Ok(data);
     }
+    let started = timing.filter(|_| !middlewares.is_empty()).map(|_| std::time::Instant::now());
+    let mut transformation_input = None;
     for middleware in middlewares {
-        data = middleware.process(data).await?;
+        let observed = observation.is_enabled()
+            && middleware.applies_to(data.namespace.as_deref(), &data.table);
+        let input_rows = data.batch.num_rows() as u64;
+        let kind = observation
+            .is_enabled()
+            .then(|| middleware.observation_kind());
+        if kind == Some(MiddlewareKind::Filter) {
+            if let Some(input_rows) = transformation_input.take() {
+                observation.record(Observation::TransformationFinished {
+                    input_rows,
+                    output_rows: Some(data.batch.num_rows() as u64),
+                    outcome: Outcome::Succeeded,
+                });
+            }
+        } else if observed && transformation_input.is_none() {
+            transformation_input = Some(input_rows);
+        }
+        let result = middleware.process(data).await;
+        if observed && kind == Some(MiddlewareKind::Filter) {
+            observation.record(Observation::FilterFinished {
+                input_rows,
+                output_rows: result
+                    .as_ref()
+                    .ok()
+                    .map(|output| output.batch.num_rows() as u64),
+                outcome: if result.is_ok() {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::Failed
+                },
+            });
+        }
+        if result.is_err() {
+            if let Some(input_rows) = transformation_input.take() {
+                observation.record(Observation::TransformationFinished {
+                    input_rows,
+                    output_rows: None,
+                    outcome: Outcome::Failed,
+                });
+            }
+        }
+        data = result?;
+    }
+    if let Some(input_rows) = transformation_input {
+        observation.record(Observation::TransformationFinished {
+            input_rows,
+            output_rows: Some(data.batch.num_rows() as u64),
+            outcome: Outcome::Succeeded,
+        });
+    }
+    if let Some(started) = started {
+        if timing.is_some_and(|timing| !timing.add_middleware(started.elapsed())) {
+            observation.report_error(ObservationError::InvalidMeasurement);
+        }
     }
     Ok(data)
 }
@@ -149,7 +224,15 @@ async fn parser_loop(
     counters: Arc<ParseCounters>,
     output_row_counts: Option<Arc<OutputRowCounts>>,
     cancellation: CancellationToken,
+    observation: ObservationHandle,
 ) -> anyhow::Result<()> {
+    if observation.is_enabled() {
+        for middleware in middlewares.iter() {
+            observation.record(Observation::MiddlewareInitialized {
+                kind: middleware.observation_kind(),
+            });
+        }
+    }
     let mut parser: Option<Box<dyn ParserSession>> = None;
     let mut downstream_pressured = false;
     let memory_limit_bytes = memory.limit();
@@ -176,7 +259,7 @@ async fn parser_loop(
             if let Some(row_counts) = &output_row_counts {
                 row_counts.observe_delivery(envelope.id, &[])?;
             }
-            output.admit(envelope.id, *dataset).await?;
+            output.admit(envelope.id, *dataset, envelope.meta.timing, &observation).await?;
             continue;
         }
         if let ReadPayload::Typed(tables) = envelope.payload {
@@ -184,7 +267,7 @@ async fn parser_loop(
             let mut output_bytes = 0_usize;
             let mut output_rows = 0_u64;
             for table in tables {
-                let table = apply_middlewares(table, middlewares.as_slice()).await?;
+                let table = apply_middlewares(table, middlewares.as_slice(), &observation, envelope.meta.timing.as_deref()).await?;
                 let bytes = arrow_batch_bytes(&table.batch);
                 output_bytes = output_bytes.saturating_add(bytes);
                 output_rows = output_rows.saturating_add(table.batch.num_rows() as u64);
@@ -225,7 +308,7 @@ async fn parser_loop(
                     id: envelope.id,
                     outputs,
                     meta: envelope.meta,
-                })
+                }, &observation)
                 .await
                 .is_err()
             {
@@ -297,6 +380,20 @@ async fn parser_loop(
             parser_worker_result("parse", parse_task.await)?;
         parser = Some(active_parser);
         let (valid, dlq, parse_busy) = parsed?;
+        if observation.is_enabled() {
+            observation.record(Observation::SourceItems {
+                counts: transferia_delivery_contracts::metrics::observation::ItemCounts {
+                    rows: valid
+                        .iter()
+                        .map(|table| table.batch.num_rows() as u64)
+                        .sum::<u64>()
+                        + dlq
+                            .as_ref()
+                            .map_or(0, |table| table.batch.num_rows() as u64),
+                    dataset_admissions: 0,
+                },
+            });
+        }
         // Parsing materializes owned Arrow arrays, so the source buffers can be
         // released before middleware allocates any additional output.
         drop(source_memory);
@@ -304,8 +401,11 @@ async fn parser_loop(
         let mut valid_bytes = 0_usize;
         let mut valid_rows = 0_usize;
         for table in valid {
-            let table = apply_middlewares(table, middlewares.as_slice()).await
-                .map_err(|error| anyhow::anyhow!("middleware failed for delivery {}: {error}", id.get()))?;
+            let table = apply_middlewares(table, middlewares.as_slice(), &observation, meta.timing.as_deref())
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("middleware failed for delivery {}: {error}", id.get())
+                })?;
             let bytes = arrow_batch_bytes(&table.batch);
             valid_bytes = valid_bytes.saturating_add(bytes);
             valid_rows = valid_rows.saturating_add(table.batch.num_rows());
@@ -363,7 +463,7 @@ async fn parser_loop(
             }
             row_counts.observe_delivery(id, &outputs)?;
         }
-        if output.send(Delivery { id, outputs, meta }).await.is_err() {
+        if output.send(Delivery { id, outputs, meta }, &observation).await.is_err() {
             return Ok(());
         }
         downstream_pressured = memory.is_transform_pressured();
@@ -422,19 +522,48 @@ async fn commit_through(
         .iter()
         .take_while(|entry| entry.id <= committed)
         .count();
+    if let Some(row_counts) = output_row_counts {
+        row_counts.validate_commit_through(committed)?;
+    }
     let markers = ledger
         .iter()
         .take(committed_entries)
-        .filter_map(|entry| entry.marker.clone())
+        .filter_map(|entry| {
+            entry.marker.clone().map(|marker| match &entry.push {
+                Some(push) => marker.with_timing(push.timing.clone()),
+                None => marker,
+            })
+        })
         .collect::<Vec<_>>();
-    if let Some(row_counts) = output_row_counts {
-        row_counts.validate_commit_through(committed)?;
+    for entry in ledger.iter_mut().take(committed_entries) {
+        if let Some(push) = &mut entry.push {
+            if !push.write_acknowledged {
+                if let Some(elapsed) = push.observer.push_elapsed(&push.timing) {
+                    push.observer.record(Observation::SourceWriteAcknowledged { elapsed });
+                }
+                push.write_acknowledged = true;
+            }
+        }
     }
     if !markers.is_empty() {
         source.commit_offsets(&markers).await.with_context(|| {
             format!("source commit failed through delivery {}", committed.get())
         })?;
         progress.record_source_commit();
+        // Destination success is necessary but insufficient: observe the
+        // source-owned operation only after its actual checkpoint succeeds.
+        for entry in ledger.iter_mut().take(committed_entries) {
+            if entry.marker.is_some() {
+                if let Some(push) = entry.push.take() {
+                    if let Some(elapsed) = push.observer.push_elapsed(&push.timing) {
+                        push.observer.record(Observation::SourceHandoffFinished {
+                            elapsed,
+                            outcome: Outcome::Succeeded,
+                        });
+                    }
+                }
+            }
+        }
     }
     if let Some(row_counts) = output_row_counts {
         row_counts.commit_through(committed)?;
@@ -562,6 +691,14 @@ async fn reader_loop_inner(
         };
 
         let batch = read?;
+        if matches!(&batch, SourceBatch::Dataset { .. }) {
+            progress.observation.record(Observation::SourceItems {
+                counts: transferia_delivery_contracts::metrics::observation::ItemCounts {
+                    rows: 0,
+                    dataset_admissions: 1,
+                },
+            });
+        }
         while let Ok(SinkEvent::CommittedThrough(id)) = events.try_recv() {
             commit_through(
                 source,
@@ -678,7 +815,11 @@ async fn reader_loop_inner(
             continue;
         }
         backoff_ms = INITIAL_BACKOFF_MS;
-        let meta = delivery_meta(source_messages);
+        let meta = DeliveryMeta {
+            source_messages,
+            timing: (progress.observation.is_enabled() && marker.is_some())
+                .then(|| Arc::new(DeliveryTiming::default())),
+        };
         if batch_memory.is_empty() && source_payload_bytes > 0 {
             let Some(reservation) = reserve_source_memory_with_events(
                 source,
@@ -696,9 +837,15 @@ async fn reader_loop_inner(
             };
             batch_memory.push(reservation);
         }
+        let push = marker.as_ref().and(meta.timing.as_ref()).map(|timing| AcceptedPush {
+            observer: progress.observation.clone(),
+            timing: timing.clone(),
+            write_acknowledged: false,
+        });
         ledger.push_back(CommitEntry {
             id: next_id,
             marker: marker.take(),
+            push,
         });
         let admission_barrier = matches!(&payload, ReadPayload::Dataset(_));
         let envelope = ReadEnvelope {
@@ -727,7 +874,8 @@ async fn reader_loop_inner(
                 }
                 permit = output.reserve() => {
                     let permit = permit.map_err(|_| anyhow::anyhow!("parser input closed"))?;
-                    permit.send(pending.take().ok_or_else(|| anyhow::anyhow!("missing pending read"))?);
+                    let envelope = pending.take().ok_or_else(|| anyhow::anyhow!("missing pending read"))?;
+                    permit.send(envelope);
                 }
             }
         }
@@ -940,6 +1088,7 @@ pub async fn run_partition_pipeline_with_progress_and_row_counts(
     };
 
     let parser_token = local.clone();
+    let observation = progress.observation.clone();
     let parser_memory = memory.clone();
     let mut parser_task = tokio::spawn(parser_loop(
         read_rx,
@@ -950,6 +1099,7 @@ pub async fn run_partition_pipeline_with_progress_and_row_counts(
         parse_counters,
         output_row_counts.clone(),
         parser_token,
+        observation,
     ));
 
     let reader_token = local.clone();

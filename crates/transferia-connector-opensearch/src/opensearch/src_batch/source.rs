@@ -409,6 +409,7 @@ impl OpenSearchSource {
             self.pending_pages.push_back((page.slice, Some(last_sort)));
         }
         self.schedule_available()?;
+        observe_source_bytes(&response.hits.hits, self.counters.observer());
         let batch = hits_to_batch(
             &self.index,
             self.partition,
@@ -433,6 +434,21 @@ impl OpenSearchSource {
             &self.counters,
         )
         .await
+    }
+}
+
+pub(super) fn observe_source_bytes(
+    hits: &[SearchHit],
+    observer: &transferia_delivery_contracts::metrics::observation::ObservationHandle,
+) {
+    if !observer.is_enabled() {
+        return;
+    }
+    for hit in hits {
+        observer.record(transferia_delivery_contracts::metrics::observation::Observation::SourceBytes {
+            kind: transferia_delivery_contracts::metrics::observation::SourceByteKind::TransportPayload,
+            bytes: hit.source.get().len() as u64,
+        });
     }
 }
 
@@ -487,6 +503,14 @@ impl Source for OpenSearchSource {
                     lease = self.memory.reserve_progress_source(bytes) => lease,
                 };
                 self.counters.add_records(rows);
+                self.counters.observer().record(
+                    transferia_delivery_contracts::metrics::observation::Observation::SourceItems {
+                        counts: transferia_delivery_contracts::metrics::observation::ItemCounts {
+                            rows,
+                            dataset_admissions: 0,
+                        },
+                    },
+                );
                 self.emitted_rows = self.emitted_rows.saturating_add(rows);
                 return Ok(SourceBatch::Typed {
                     tables: vec![TableData::new(

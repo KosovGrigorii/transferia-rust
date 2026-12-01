@@ -543,6 +543,7 @@ fn mysql_changelog_delivery(
             ]),
         }],
         meta: DeliveryMeta {
+            timing: None,
             source_messages: rows as u64,
         },
     })
@@ -643,7 +644,7 @@ async fn mysql_sink_commits_atomically_and_rolls_back_failed_delivery() -> anyho
                 vec!["one", "two", "three"],
                 false,
             )?],
-            meta: DeliveryMeta { source_messages: 3 },
+            meta: DeliveryMeta { source_messages: 3, timing: None },
         })
         .await?;
     assert_eq!(
@@ -663,7 +664,7 @@ async fn mysql_sink_commits_atomically_and_rolls_back_failed_delivery() -> anyho
                 )?,
                 sink_batch(&memory, "json_rows", vec![1], vec!["not json"], true)?,
             ],
-            meta: DeliveryMeta { source_messages: 2 },
+            meta: DeliveryMeta { source_messages: 2, timing: None },
         })
         .await?;
     drop(delivery_tx);

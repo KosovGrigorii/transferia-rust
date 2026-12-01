@@ -826,6 +826,7 @@ fn debezium_registry_wrapper_supports_json_avro_and_protobuf_without_losing_tomb
             &[0],
         )?;
         let batch = SerializedBatch {
+            namespace: None,
             table: "accounts".into(),
             messages: vec![
                 SerializedMessage {
@@ -876,6 +877,7 @@ fn mysql_debezium_envelope_survives_json_schema_registry_wrapper() -> anyhow::Re
     let value = br#"{"before":null,"after":{"u64":"AP//////////"},"source":{"version":"transferia","connector":"mysql","name":"inventory","ts_ms":1000,"snapshot":"false","db":"inventory","sequence":null,"ts_us":1000000,"ts_ns":1000000000,"table":"accounts","server_id":4294967295,"gtid":"11111111-1111-1111-1111-111111111111:blue:2","file":"mysql-bin.000001","pos":100,"row":0,"thread":null,"query":null},"op":"c","ts_ms":2000,"ts_us":2000000,"ts_ns":2000000000,"transaction":null}"#;
     let encoded = encode_debezium_registered_batch(
         SerializedBatch {
+            namespace: None,
             table: "accounts".into(),
             messages: vec![SerializedMessage {
                 key: None,

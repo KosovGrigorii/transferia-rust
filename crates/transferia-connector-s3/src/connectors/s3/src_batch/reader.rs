@@ -14,6 +14,10 @@ use transferia_core::failure::DataPlaneFailure;
 use transferia_core::memory::PipelineMemory;
 use transferia_core::source::{CommitMarker, Source};
 
+#[path = "observed_parquet.rs"]
+mod observed_parquet;
+use observed_parquet::ObservedParquetReader;
+
 pub(super) struct S3Source {
     store: Arc<dyn object_store::ObjectStore>,
     keys: Arc<Vec<Path>>,
@@ -24,11 +28,8 @@ pub(super) struct S3Source {
     counters: Arc<SourceCounters>,
     parquet: Option<(Arc<str>, usize, arrow::datatypes::SchemaRef)>,
     parquet_key: Option<Path>,
-    parquet_stream: Option<
-        parquet::arrow::async_reader::ParquetRecordBatchStream<
-            parquet::arrow::async_reader::ParquetObjectReader,
-        >,
-    >,
+    parquet_stream:
+        Option<parquet::arrow::async_reader::ParquetRecordBatchStream<ObservedParquetReader>>,
 }
 
 impl S3Source {
@@ -94,9 +95,12 @@ impl S3Source {
                 let Some(key) = self.keys.get(self.next) else {
                     return Ok(Some(SourceBatch::Finished));
                 };
-                let reader = parquet::arrow::async_reader::ParquetObjectReader::new(
-                    Arc::clone(&self.store),
-                    key.clone(),
+                let reader = ObservedParquetReader::new(
+                    parquet::arrow::async_reader::ParquetObjectReader::new(
+                        Arc::clone(&self.store),
+                        key.clone(),
+                    ),
+                    self.counters.observer().clone(),
                 );
                 let builder = tokio::select! {
                     biased;
@@ -138,6 +142,14 @@ impl S3Source {
         let rows = batch.num_rows() as u64;
         let memory = self.memory.reserve_progress_source(bytes).await;
         self.counters.add_records(rows);
+        self.counters
+            .observer()
+            .record(crate::metrics::observation::Observation::SourceItems {
+                counts: crate::metrics::observation::ItemCounts {
+                    rows,
+                    dataset_admissions: 0,
+                },
+            });
         self.counters.add_network_decoded_bytes(bytes as u64);
         let commit_marker = i64::try_from(self.next)
             .map_err(|error| DataPlaneFailure::fatal(anyhow::Error::from(error)))?;
