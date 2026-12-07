@@ -68,7 +68,7 @@ pub async fn check_authentication(
             include_groups: false,
         },
     );
-    set_ydb_headers(request.metadata_mut(), &token)?;
+    set_ydb_headers(request.metadata_mut(), &token, YDB_DATABASE)?;
     let path = http::uri::PathAndQuery::from_static("/Ydb.Discovery.V1.DiscoveryService/WhoAmI");
     let response: crate::connectors::logbroker::proto::discovery::WhoAmIResponse = tokio::select! {
         biased;
@@ -400,6 +400,7 @@ pub struct PreviewMetadataItem {
 }
 
 fn validate_connection_config(cfg: &LogbrokerSourceConnectionConfig) -> anyhow::Result<()> {
+    validate_read_paths(&cfg.database, &cfg.topics, cfg.driver)?;
     crate::connectors::address::validate_host("logbroker.host", &cfg.host)?;
     crate::connectors::address::validate_port("logbroker.port", cfg.port)?;
     anyhow::ensure!(!cfg.topics.is_empty(), "logbroker.topics must not be empty");
@@ -438,7 +439,7 @@ pub async fn check_topic_connection(
                     include_stats: false,
                     include_location: false,
                 });
-            set_ydb_headers(request.metadata_mut(), &token)?;
+            set_ydb_headers(request.metadata_mut(), &token, YDB_DATABASE)?;
             let response = tokio::time::timeout(NETWORK_TIMEOUT, client.describe_topic(request))
                 .await
                 .map_err(|_| anyhow::anyhow!("YDB Topic connection check timed out"))??
@@ -515,9 +516,22 @@ impl SourceConnector for PqV1DriverSourceConnector {
 fn validate_config(cfg: &LogbrokerSourceConfig) -> anyhow::Result<()> {
     crate::connectors::address::validate_host("logbroker.host", &cfg.host)?;
     crate::connectors::address::validate_port("logbroker.port", cfg.port)?;
-    anyhow::ensure!(!cfg.topics.is_empty(), "logbroker.topics must not be empty");
-    let mut topic_paths = HashSet::with_capacity(cfg.topics.len());
-    for topic in &cfg.topics {
+    validate_read_paths(&cfg.database, &cfg.topics, cfg.driver)?;
+    anyhow::ensure!(!cfg.consumer_name.is_empty() && !cfg.consumer_name.starts_with("//"), "logbroker.consumer_name must be a nonempty path with at most one leading slash");
+    anyhow::ensure!(cfg.trusted_plaintext, "logbroker.trusted_plaintext must be true; use a verified TLS tunnel outside a trusted network");
+    anyhow::ensure!((1..=MAX_READ_BUFFER_BYTES).contains(&cfg.read_buffer_bytes), "logbroker.read_buffer_bytes must be in 1..={MAX_READ_BUFFER_BYTES}");
+    cfg.auth.validate()
+}
+
+fn validate_read_paths(database: &str, topics: &[LogbrokerTopicConfig], driver: LogbrokerDriver) -> anyhow::Result<()> {
+    validate_database(database)?;
+    if driver == LogbrokerDriver::Pqv1 {
+        anyhow::ensure!(database == YDB_DATABASE && topics.iter().all(|t| t.read_path.is_none()), "database/read_path overrides require driver=ydb");
+    }
+    anyhow::ensure!(!topics.is_empty(), "logbroker.topics must not be empty");
+    let mut topic_paths = HashSet::with_capacity(topics.len());
+    let mut wire_paths = HashSet::with_capacity(topics.len());
+    for topic in topics {
         anyhow::ensure!(
             !topic.path.is_empty(),
             "logbroker.topics[].path must not be empty"
@@ -532,6 +546,10 @@ fn validate_config(cfg: &LogbrokerSourceConfig) -> anyhow::Result<()> {
             "logbroker.topics contains duplicate path '{}'",
             topic.path
         );
+        anyhow::ensure!(!topic.wire_path().is_empty() && !topic.wire_path().starts_with('/'), "logbroker topics require nonempty read paths with at most one leading slash");
+        for alias in [topic.wire_path().to_owned(),format!("{}/{}",database.trim_matches('/'),topic.wire_path())] {
+            anyhow::ensure!(wire_paths.insert(alias), "logbroker topic wire paths overlap");
+        }
         let mut partitions = HashSet::with_capacity(topic.partitions.len());
         for partition_id in &topic.partitions {
             anyhow::ensure!(
@@ -546,26 +564,15 @@ fn validate_config(cfg: &LogbrokerSourceConfig) -> anyhow::Result<()> {
             );
         }
     }
-    anyhow::ensure!(
-        !cfg.consumer_name.is_empty(),
-        "logbroker.consumer_name must not be empty"
-    );
-    anyhow::ensure!(
-        !cfg.consumer_name.starts_with("//"),
-        "logbroker.consumer_name must have at most one leading slash"
-    );
-    anyhow::ensure!(
-        cfg.trusted_plaintext,
-        "logbroker.trusted_plaintext must be true; use a verified TLS tunnel outside a trusted network"
-    );
-    anyhow::ensure!(
-        (1..=MAX_READ_BUFFER_BYTES).contains(&cfg.read_buffer_bytes),
-        "logbroker.read_buffer_bytes must be in 1..={MAX_READ_BUFFER_BYTES}"
-    );
-    cfg.auth.validate()
+    Ok(())
 }
 
-fn set_ydb_headers(metadata: &mut tonic::metadata::MetadataMap, token: &str) -> anyhow::Result<()> {
+fn validate_database(database: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(database.starts_with('/') && !database.ends_with('/') && !database.contains("//") && database.split('/').skip(1).all(|p| !matches!(p,""|"."|"..")) && database.bytes().all(|b| (0x21..=0x7e).contains(&b)), "logbroker.database must be an absolute ASCII database path");
+    Ok(())
+}
+
+fn set_ydb_headers(metadata: &mut tonic::metadata::MetadataMap, token: &str, database: &str) -> anyhow::Result<()> {
     metadata.insert(
         "x-ydb-auth-ticket",
         tonic::metadata::AsciiMetadataValue::try_from(token)
@@ -573,7 +580,7 @@ fn set_ydb_headers(metadata: &mut tonic::metadata::MetadataMap, token: &str) -> 
     );
     metadata.insert(
         "x-ydb-database",
-        tonic::metadata::AsciiMetadataValue::from_static(YDB_DATABASE),
+        tonic::metadata::AsciiMetadataValue::try_from(database).map_err(|_| anyhow::anyhow!("invalid database metadata"))?,
     );
     Ok(())
 }
@@ -602,6 +609,7 @@ impl SourceConnector for YdbDriverSourceConnector {
             let connection = LogbrokerSourceConnectionConfig {
                 host: self.cfg.host.clone(),
                 port: self.cfg.port,
+                database: self.cfg.database.clone(),
                 topics: self.cfg.topics.clone(),
                 consumer_name: self.cfg.consumer_name.clone(),
                 auth: self.cfg.auth.clone(),

@@ -31,6 +31,7 @@ async fn decoded_values_remain_outstanding_through_buffer_consumption_until_comm
     let memory = PipelineMemory::new(4096);
     let mut source = YdbTopicSource {
         outgoing, incoming, buffered_batches: VecDeque::new(), topic_filters: HashMap::new(),
+        topic_names: [("first","account/first"),("second","account/second")].into_iter().map(|(wire,logical)|(Arc::from(wire),Arc::from(logical))).collect::<HashMap<_,_>>().into(),
         partition_sessions: [(1, "first"), (2, "second")].into_iter().map(|(id, topic)| (id, PartitionSessionState {
             topic_path: topic.into(), partition_id: id, committed_offset: 0, read_through: 0,
             pending_graceful_stop: false, invalidated: false,
@@ -54,6 +55,8 @@ async fn decoded_values_remain_outstanding_through_buffer_consumption_until_comm
         }).collect(),
     };
     let SessionEvent::Batch(first) = source.decode_response(response(0)).await.unwrap() else { panic!("expected data") };
+    let SourceBatch::Raw { messages, .. } = &first else { panic!("expected raw data") };
+    assert_eq!(messages[0].meta.topic.as_deref(),Some("account/first"));
     assert_eq!(events.0.lock().unwrap().last(), Some(&Some(8)));
     let second = source.read_batch().await.unwrap();
     let markers = [first, second].into_iter().map(|batch| {

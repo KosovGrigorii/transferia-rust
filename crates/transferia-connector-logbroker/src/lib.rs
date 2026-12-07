@@ -88,6 +88,7 @@ pub fn register_with_parsers(
                 if complete && config.auth.is_configured() {
                     let connection = logbroker::src_stream::LogbrokerSourceConnectionConfig {
                         host: config.host, port: config.port, topics: config.topics,
+                        database: config.database,
                         consumer_name: config.consumer_name, auth: config.auth,
                         driver: config.driver.unwrap_or(logbroker::LogbrokerDriver::Ydb),
                         trusted_plaintext: config.trusted_plaintext,

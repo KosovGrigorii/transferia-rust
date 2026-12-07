@@ -205,20 +205,12 @@ fn accepts_dynamic_and_explicit_topic_partitions() -> anyhow::Result<()> {
 }
 
 #[test]
-fn rejects_old_hosts_and_database_fields() {
+fn rejects_old_hosts_and_timeout_fields() {
     let Err(error) = connector("hosts: [localhost]\n") else {
         panic!("hosts must be rejected");
     };
     assert!(
         error.to_string().contains("unknown field `hosts`"),
-        "{error:#}"
-    );
-
-    let Err(error) = connector("database: /Root\n") else {
-        panic!("database must be rejected");
-    };
-    assert!(
-        error.to_string().contains("unknown field `database`"),
         "{error:#}"
     );
 
@@ -231,6 +223,23 @@ fn rejects_old_hosts_and_database_fields() {
             .contains("unknown field `network_timeout_ms`"),
         "{error:#}"
     );
+}
+
+#[test]
+fn explicit_database_and_read_path_preserve_logical_topic() -> anyhow::Result<()> {
+    let c = connector_with_topics("  - path: account/topic\n    read_path: topic\n", "database: /Root/namespace/account\n")?;
+    let request = source::init_message(&c.cfg,0);
+    let Some(ClientMessage::InitRequest(request)) = request.client_message else { panic!() };
+    assert_eq!(request.topics_read_settings[0].path,"topic");
+    assert_eq!(c.cfg.topics[0].path,"account/topic");
+    assert!(c.cfg.topics[0].matches_wire_path(&c.cfg.database,"/Root/namespace/account/topic"));
+    let mut headers = tonic::metadata::MetadataMap::new();
+    set_ydb_headers(&mut headers,"synthetic",&c.cfg.database)?;
+    assert_eq!(headers.get("x-ydb-database").unwrap(),"/Root/namespace/account");
+    assert!(connector("database: relative\n").is_err());
+    assert!(connector_with_topics("  - path: first\n    read_path: same\n  - path: second\n    read_path: same\n", "").is_err());
+    assert!(connector_with_topics("  - path: first\n    read_path: same\n  - path: second\n    read_path: /Root/same\n", "").is_err());
+    Ok(())
 }
 
 #[test]

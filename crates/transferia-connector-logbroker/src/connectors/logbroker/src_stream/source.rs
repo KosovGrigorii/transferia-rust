@@ -69,6 +69,7 @@ pub(super) struct YdbTopicSource {
     incoming: tonic::Streaming<FromServer>,
     buffered_batches: VecDeque<SourceBatch>,
     topic_filters: HashMap<Arc<str>, Option<HashSet<i64>>>,
+    topic_names: Arc<HashMap<Arc<str>, Arc<str>>>,
     partition_sessions: HashMap<i64, PartitionSessionState>,
     allow_ttl_rewind: bool,
     cancellation: CancellationToken,
@@ -94,7 +95,7 @@ impl YdbTopicSource {
         client = client.max_decoding_message_size(MAX_DECOMPRESSED_BATCH_BYTES);
         let (outgoing, receiver) = mpsc::channel(OUTGOING_CHANNEL_CAPACITY);
         let mut request = Request::new(ReceiverStream::new(receiver));
-        set_ydb_headers(request.metadata_mut(), token.as_ref())?;
+        set_ydb_headers(request.metadata_mut(), token.as_ref(), &config.database)?;
         outgoing
             .send(init_message(config, reader_lane))
             .await
@@ -122,6 +123,10 @@ impl YdbTopicSource {
                     (Arc::from(topic.path.as_str()), filter)
                 })
                 .collect(),
+            topic_names: config.topics.iter().filter(|topic|topic.read_path.is_some()).flat_map(|topic| {
+                let logical: Arc<str> = Arc::from(topic.path.as_str());
+                [(Arc::from(topic.wire_path()), logical.clone()), (Arc::from(format!("{}/{}", config.database.trim_matches('/'), topic.wire_path())), logical)]
+            }).collect::<HashMap<_,_>>().into(),
             partition_sessions: HashMap::new(),
             allow_ttl_rewind: config.allow_ttl_rewind,
             cancellation,
@@ -223,7 +228,9 @@ impl YdbTopicSource {
                     .topic_filters
                     .iter()
                     .find_map(|(path, partitions)| {
-                        topic_paths_equal(path, &session.path).then_some(partitions)
+                        let logical = self.topic_names.get(canonical_topic_path(&session.path))
+                            .map_or(session.path.as_str(), |path| path.as_ref());
+                        topic_paths_equal(path,logical).then_some(partitions)
                     })
                     .ok_or_else(|| {
                         fatal(anyhow!(
@@ -497,11 +504,13 @@ impl YdbTopicSource {
             )
             .await;
         let started = Instant::now();
+        let topic_names = Arc::clone(&self.topic_names);
         let decoded = tokio::task::spawn_blocking(move || {
             partition_batches
                 .into_iter()
                 .map(|(session_id, topic, partition_id, batches)| {
-                    decode_batches(batches, &topic, partition_id)
+                    let logical = topic_names.get(canonical_topic_path(&topic)).unwrap_or(&topic);
+                    decode_batches(batches, logical, partition_id)
                         .map(|decoded| (session_id, topic, partition_id, decoded))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()
@@ -685,7 +694,7 @@ pub(super) async fn check_read_connection(
     client = client.max_decoding_message_size(super::CONTROL_PLANE_MAX_GRPC_MESSAGE_BYTES);
     let (outgoing, receiver) = mpsc::channel(1);
     let mut request = Request::new(ReceiverStream::new(receiver));
-    set_ydb_headers(request.metadata_mut(), token)?;
+    set_ydb_headers(request.metadata_mut(), token, &config.database)?;
     outgoing
         .send(connection_check_init_message(config))
         .await
@@ -742,7 +751,7 @@ pub(super) async fn preview_message(
     client = client.max_decoding_message_size(super::CONTROL_PLANE_MAX_GRPC_MESSAGE_BYTES);
     let (outgoing, receiver) = mpsc::channel(4);
     let mut request = Request::new(ReceiverStream::new(receiver));
-    set_ydb_headers(request.metadata_mut(), token)?;
+    set_ydb_headers(request.metadata_mut(), token, &config.database)?;
     outgoing
         .send(connection_check_init_message(config))
         .await
@@ -774,12 +783,14 @@ pub(super) async fn preview_message(
                 Some(ServerMessage::StartPartitionSessionRequest(request)) => {
                     let session = request.partition_session.ok_or_else(|| anyhow!("YDB Topic preview assignment has no partition session"))?;
                     anyhow::ensure!(
-                        config.topics.iter().any(|topic| topic_paths_equal(&topic.path, &session.path) && (topic.partitions.is_empty() || topic.partitions.contains(&session.partition_id))),
+                        config.topics.iter().any(|topic| topic.matches_wire_path(&config.database, &session.path) && (topic.partitions.is_empty() || topic.partitions.contains(&session.partition_id))),
                         "YDB Topic preview assigned unconfigured topic or partition '{}:{}'",
                         session.path,
                         session.partition_id
                     );
-                    sessions.insert(session.partition_session_id, (Arc::from(session.path), session.partition_id));
+                    let logical = config.topics.iter().find(|topic|topic.matches_wire_path(&config.database, &session.path)).ok_or_else(||anyhow!("unconfigured preview topic"))?;
+                    let logical = if logical.read_path.is_some() { logical.path.as_str() } else { session.path.as_str() };
+                    sessions.insert(session.partition_session_id, (Arc::from(logical), session.partition_id));
                     outgoing.send(FromClient {
                         client_message: Some(ClientMessage::StartPartitionSessionResponse(StartPartitionSessionResponse {
                             partition_session_id: session.partition_session_id,
@@ -905,7 +916,7 @@ pub(super) fn connection_check_init_message(
                 .topics
                 .iter()
                 .map(|topic| TopicReadSettings {
-                    path: canonical_topic_path(&topic.path).to_owned(),
+                    path: topic.wire_path().to_owned(),
                     partition_ids: topic.partitions.clone(),
                     max_lag: None,
                     read_from: None,
@@ -1103,7 +1114,7 @@ pub(super) fn init_message(config: &LogbrokerSourceConfig, reader_lane: i64) -> 
                 .topics
                 .iter()
                 .map(|topic| TopicReadSettings {
-                    path: canonical_topic_path(&topic.path).to_owned(),
+                    path: topic.wire_path().to_owned(),
                     partition_ids: topic.partitions.clone(),
                     max_lag: None,
                     read_from: None,

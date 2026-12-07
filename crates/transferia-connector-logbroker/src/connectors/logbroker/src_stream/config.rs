@@ -10,6 +10,10 @@ pub struct LogbrokerTopicConfig {
     #[schemars(title = "Topic path")]
     pub path: String,
 
+    /// Explicit transport path; `path` remains the logical topic in records.
+    #[serde(default)]
+    pub read_path: Option<String>,
+
     #[serde(default)]
     #[schemars(
         title = "Partition IDs",
@@ -25,6 +29,9 @@ pub struct LogbrokerSourceConfig {
     pub host: String,
 
     pub port: u16,
+
+    #[serde(default = "default_database")]
+    pub database: String,
 
     #[schemars(extend("x-ui" = { "control_width": "auth" }))]
     pub auth: LogbrokerAuthConfig,
@@ -76,6 +83,9 @@ pub struct LogbrokerSourceConnectionConfig {
 
     pub port: u16,
 
+    #[serde(default = "default_database")]
+    pub database: String,
+
     pub topics: Vec<LogbrokerTopicConfig>,
 
     pub consumer_name: String,
@@ -95,6 +105,9 @@ pub struct LogbrokerSourceCheckConfig {
     pub host: String,
 
     pub port: u16,
+
+    #[serde(default = "default_database")]
+    pub database: String,
 
     pub auth: LogbrokerAuthConfig,
 
@@ -124,4 +137,17 @@ pub(super) const fn default_pqv1_decompression_concurrency() -> usize {
 
 const fn default_trusted_plaintext() -> bool {
     true
+}
+
+fn default_database() -> String { "/Root".to_owned() }
+
+impl LogbrokerTopicConfig {
+    pub(super) fn wire_path(&self) -> &str {
+        super::source::canonical_topic_path(self.read_path.as_deref().unwrap_or(&self.path))
+    }
+
+    pub(super) fn matches_wire_path(&self, database: &str, assigned: &str) -> bool {
+        let assigned = super::source::canonical_topic_path(assigned);
+        assigned == self.wire_path() || assigned == format!("{}/{}", database.trim_matches('/'), self.wire_path())
+    }
 }
