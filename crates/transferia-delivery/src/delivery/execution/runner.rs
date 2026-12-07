@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
-use tokio::task::JoinSet;
+use tokio::task::{Id, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use super::PipelineProgress;
@@ -458,7 +459,7 @@ impl PipelineExecution {
                     biased;
                     result = self.tasks.join_next() => result,
                     () = self.cancellation.cancelled() => {
-                        stop_partition_tasks(&mut self.tasks, &self.cancellation).await;
+                        let _failure = stop_partition_tasks(&mut self.tasks, &self.cancellation, None).await;
                         return Ok(());
                     }
                 };
@@ -471,7 +472,7 @@ impl PipelineExecution {
                     Ok(Ok(PartitionTaskCompletion::Cancelled))
                         if self.cancellation.is_cancelled() =>
                     {
-                        stop_partition_tasks(&mut self.tasks, &self.cancellation).await;
+                        let _failure = stop_partition_tasks(&mut self.tasks, &self.cancellation, None).await;
                         return Ok(());
                     }
                     Ok(Ok(completion)) => {
@@ -535,7 +536,7 @@ impl PipelineExecution {
     }
 
     pub async fn shutdown(&mut self) {
-        stop_partition_tasks(&mut self.tasks, &self.cancellation).await;
+        let _failure = stop_partition_tasks(&mut self.tasks, &self.cancellation, None).await;
     }
 }
 
@@ -866,6 +867,7 @@ async fn start_execution_phase(
     dependencies.phase_finite = phase.finite;
     dependencies.completed_snapshot_rows = completed_snapshot_rows;
     let mut tasks = JoinSet::new();
+    let mut startup_task_ids = BTreeMap::new();
     let mut startup_receivers = Vec::new();
     for partition_id in partitions {
         let parse_counters = Arc::new(ParseCounters::new());
@@ -875,7 +877,7 @@ async fn start_execution_phase(
         metrics_registry.set_delivery_guarantee(partition_id, guarantee);
         let (startup, startup_receiver) = oneshot::channel();
         startup_receivers.push((partition_id, startup_receiver));
-        tasks.spawn(run_partition_task(
+        let task = tasks.spawn(run_partition_task(
             partition_id,
             dependencies.clone(),
             parse_counters,
@@ -883,9 +885,23 @@ async fn start_execution_phase(
             startup,
             worker_index,
         ));
+        startup_task_ids.insert(partition_id, task.id());
     }
     if let Err(error) = wait_for_partition_startup(startup_receivers, &base.cancellation).await {
-        stop_partition_tasks(&mut tasks, &base.cancellation).await;
+        // Cleanup cancels this token too; distinguish caller cancellation before
+        // stopping siblings so it does not become a terminal startup failure.
+        let cancelled = base.cancellation.is_cancelled();
+        let failed_startup_task = error
+            .downcast_ref::<PartitionStartupFailure>()
+            .and_then(|failure| startup_task_ids.get(&failure.partition_id))
+            .copied();
+        let failure =
+            stop_partition_tasks(&mut tasks, &base.cancellation, failed_startup_task).await;
+        if !cancelled {
+            if let Some(failure) = failure {
+                return Err(anyhow::Error::new(failure)).context(error);
+            }
+        }
         return Err(error);
     }
     Ok(Some(StartedExecutionPhase {
@@ -906,7 +922,7 @@ async fn run_partition_attempt(
     output_row_counts: Option<Arc<OutputRowCounts>>,
 ) -> DataPlaneResult<()> {
     let memory = PipelineMemory::new(dependencies.memory_limit);
-    let source = dependencies
+    let mut source = dependencies
         .source_connector
         .build_source(SourceBuildContext {
             partition_id,
@@ -953,11 +969,23 @@ async fn run_partition_attempt(
         discovery,
         durable: dependencies.durable.clone(),
     };
-    let sink = dependencies
+    let sink = match dependencies
         .sink_connector
         .build_sink(sink_context.clone())
         .await
-        .map_err(|error| DataPlaneFailure::retryable(error.context("sink creation failed")))?;
+    {
+        Ok(sink) => sink,
+        Err(error) => {
+            let failure = connector_build_failure(error).context("sink creation failed");
+            // The pipeline does not own the source yet, so release its resources
+            // here without replacing the sink failure with a shutdown failure.
+            attempt_token.cancel();
+            if source.shutdown().await.is_err() {
+                tracing::warn!("source shutdown failed while handling a sink creation failure");
+            }
+            return Err(failure);
+        }
+    };
     if let Some(startup) = startup.take() {
         let _ignored = startup.send(());
     }
@@ -993,7 +1021,21 @@ async fn run_partition_attempt(
 }
 
 fn source_build_failure(error: anyhow::Error) -> DataPlaneFailure {
-    DataPlaneFailure::retryable_or_passthrough(error).context("source creation failed")
+    connector_build_failure(error).context("source creation failed")
+}
+
+fn connector_build_failure(error: anyhow::Error) -> DataPlaneFailure {
+    // An owned downcast extracts the failure but discards any surrounding
+    // anyhow context. Inspect its disposition by reference and retain the whole
+    // error as the cause, including connector context outside the typed failure.
+    if error
+        .downcast_ref::<DataPlaneFailure>()
+        .is_some_and(|failure| !failure.is_retryable())
+    {
+        DataPlaneFailure::fatal(error)
+    } else {
+        DataPlaneFailure::retryable(error)
+    }
 }
 
 const INITIAL_PARTITION_RESTART_DELAY: core::time::Duration = core::time::Duration::from_secs(1);
@@ -1180,16 +1222,40 @@ enum PartitionTaskCompletion {
     Cancelled,
 }
 
+#[derive(Debug)]
+struct PartitionStartupFailure {
+    partition_id: i64,
+}
+
+impl std::fmt::Display for PartitionStartupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "partition {} stopped before constructing its source and sink",
+            self.partition_id
+        )
+    }
+}
+
 async fn wait_for_partition_startup(
     receivers: Vec<(i64, oneshot::Receiver<()>)>,
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
-    for (partition_id, receiver) in receivers {
+    // A later partition may fail while an earlier one is still retrying its
+    // construction. Observe every acknowledgement without partition ordering.
+    let mut pending = receivers
+        .into_iter()
+        .map(|(partition_id, receiver)| async move { (partition_id, receiver.await) })
+        .collect::<FuturesUnordered<_>>();
+    while !pending.is_empty() {
         tokio::select! {
+            biased;
             () = cancellation.cancelled() => anyhow::bail!("worker startup was cancelled"),
-            result = receiver => result.with_context(|| {
-                format!("partition {partition_id} stopped before constructing its source and sink")
-            })?,
+            result = pending.next() => {
+                if let Some((partition_id, result)) = result {
+                    result.with_context(|| PartitionStartupFailure { partition_id })?;
+                }
+            }
         }
     }
     Ok(())
@@ -1212,9 +1278,21 @@ fn classify_partition_completion(
 async fn stop_partition_tasks(
     tasks: &mut JoinSet<DataPlaneResult<PartitionTaskCompletion>>,
     cancellation: &CancellationToken,
-) {
+    failed_startup_task: Option<Id>,
+) -> Option<DataPlaneFailure> {
     cancellation.cancel();
-    while tasks.join_next().await.is_some() {}
+    let mut failure: Option<DataPlaneFailure> = None;
+    while let Some(result) = tasks.join_next_with_id().await {
+        if let Ok((task_id, Err(error))) = result {
+            // Only the task whose acknowledgement closed owns the startup
+            // failure. A sibling's cancellation cleanup must not replace it,
+            // even if the sibling also returns a fatal failure.
+            if Some(task_id) == failed_startup_task {
+                failure = Some(error);
+            }
+        }
+    }
+    failure
 }
 
 #[cfg(test)]

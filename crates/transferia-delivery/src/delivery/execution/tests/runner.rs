@@ -97,6 +97,14 @@ struct PhaseSourceConnector {
     prepared: Option<PreparedSourceExecution>,
     snapshot_read: SnapshotRead,
     events: Arc<PhaseEvents>,
+    build_steps: Mutex<BTreeMap<i64, VecDeque<SourceBuildStep>>>,
+    fail_shutdown: bool,
+}
+
+enum SourceBuildStep {
+    Fail(anyhow::Error),
+    FailAfterEvent(&'static str, anyhow::Error),
+    FailOnCancellation(anyhow::Error),
 }
 
 impl SourceConnector for PhaseSourceConnector {
@@ -169,6 +177,12 @@ impl SourceConnector for PhaseSourceConnector {
             "build:{:?}:{}",
             context.phase, context.partition_id
         ));
+        let build_step = self
+            .build_steps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&context.partition_id)
+            .and_then(VecDeque::pop_front);
         let read = match context.phase {
             SourcePhase::Snapshot => match &self.snapshot_read {
                 SnapshotRead::Finish => PhaseSourceRead::Finish,
@@ -186,12 +200,30 @@ impl SourceConnector for PhaseSourceConnector {
             partition_id: context.partition_id,
             read,
             events: Arc::clone(&self.events),
+            cancellation: context.cancellation.clone(),
+            fail_shutdown: self.fail_shutdown,
         };
         Box::pin(async move {
             anyhow::ensure!(
                 replay_identity.as_deref() == Some("phase-runner-test-revision-1"),
                 "runner did not pass the plan replay identity to source construction"
             );
+            match build_step {
+                Some(SourceBuildStep::Fail(error)) => return Err(error),
+                Some(SourceBuildStep::FailAfterEvent(event, error)) => {
+                    source.events.wait_for(event).await;
+                    return Err(error);
+                }
+                Some(SourceBuildStep::FailOnCancellation(error)) => {
+                    context.cancellation.cancelled().await;
+                    source.events.push(format!(
+                        "build_cancelled:{:?}:{}",
+                        context.phase, context.partition_id
+                    ));
+                    return Err(error);
+                }
+                None => {}
+            }
             Ok(Box::new(source) as Box<dyn Source>)
         })
     }
@@ -217,6 +249,8 @@ struct PhaseSource {
     partition_id: i64,
     read: PhaseSourceRead,
     events: Arc<PhaseEvents>,
+    cancellation: CancellationToken,
+    fail_shutdown: bool,
 }
 
 impl Source for PhaseSource {
@@ -246,6 +280,26 @@ impl Source for PhaseSource {
     ) -> BoxFuture<'ctx, DataPlaneResult<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, DataPlaneResult<()>> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            self.events
+                .push(format!("shutdown:{:?}:{}", self.phase, self.partition_id));
+            if self.cancellation.is_cancelled() {
+                self.events.push(format!(
+                    "shutdown_cancelled:{:?}:{}",
+                    self.phase, self.partition_id
+                ));
+            }
+            if self.fail_shutdown {
+                return Err(DataPlaneFailure::fatal(anyhow::anyhow!(
+                    "injected source shutdown failure"
+                )));
+            }
+            Ok(())
+        })
+    }
 }
 
 struct UnusedParserFactory;
@@ -259,6 +313,7 @@ impl ParserFactory for UnusedParserFactory {
 struct PhaseSinkConnector {
     prepare_calls: AtomicU64,
     events: Arc<PhaseEvents>,
+    build_failures: Mutex<VecDeque<anyhow::Error>>,
 }
 
 impl PhaseSinkConnector {
@@ -266,6 +321,7 @@ impl PhaseSinkConnector {
         Self {
             prepare_calls: AtomicU64::new(0),
             events,
+            build_failures: Mutex::default(),
         }
     }
 }
@@ -291,9 +347,20 @@ impl SinkConnector for PhaseSinkConnector {
 
     fn build_sink(
         &self,
-        _context: SinkBuildContext,
+        context: SinkBuildContext,
     ) -> BoxFuture<'_, anyhow::Result<Box<dyn Sink>>> {
-        Box::pin(async { Ok(Box::new(PhaseSink) as Box<dyn Sink>) })
+        self.events.push(format!("build_sink:{}", context.partition_id));
+        let failure = self
+            .build_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
+        Box::pin(async move {
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            Ok(Box::new(PhaseSink) as Box<dyn Sink>)
+        })
     }
 }
 
@@ -654,6 +721,8 @@ async fn authoritative_discovery_is_revalidated_before_sink_prepare() {
         }),
         snapshot_read: SnapshotRead::Finish,
         events: Arc::clone(&events),
+        build_steps: Mutex::default(),
+        fail_shutdown: false,
     });
     let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
     let error = start_pipeline(
@@ -686,6 +755,8 @@ async fn prepared_execution_may_resume_from_an_exact_phase_suffix() {
         }),
         snapshot_read: SnapshotRead::Finish,
         events: Arc::clone(&events),
+        build_steps: Mutex::default(),
+        fail_shutdown: false,
     });
     let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
     let cancellation = CancellationToken::new();
@@ -727,6 +798,8 @@ async fn prepared_execution_rejects_a_non_suffix_before_sink_prepare() {
         }),
         snapshot_read: SnapshotRead::Finish,
         events: Arc::clone(&events),
+        build_steps: Mutex::default(),
+        fail_shutdown: false,
     });
     let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
     let error = start_pipeline(
@@ -783,6 +856,8 @@ async fn every_snapshot_partition_finishes_before_phase_completion_and_stream_bu
         prepared: None,
         snapshot_read: SnapshotRead::Wait(gates),
         events: Arc::clone(&events),
+        build_steps: Mutex::default(),
+        fail_shutdown: false,
     });
     let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
     let cancellation = CancellationToken::new();
@@ -844,6 +919,8 @@ async fn snapshot_failure_never_completes_the_phase_or_starts_stream() {
         prepared: None,
         snapshot_read: SnapshotRead::Fatal,
         events: Arc::clone(&events),
+        build_steps: Mutex::default(),
+        fail_shutdown: false,
     });
     let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
     let execution = start_pipeline(
@@ -879,6 +956,8 @@ async fn snapshot_cancellation_never_completes_the_phase_or_starts_stream() {
         prepared: None,
         snapshot_read: SnapshotRead::Wait(Arc::new(BTreeMap::from([(0, gate)]))),
         events: Arc::clone(&events),
+        build_steps: Mutex::default(),
+        fail_shutdown: false,
     });
     let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
     let cancellation = CancellationToken::new();
@@ -916,6 +995,8 @@ async fn cancellation_after_snapshot_drain_waits_for_phase_barrier_and_skips_str
         prepared: None,
         snapshot_read: SnapshotRead::Finish,
         events: Arc::clone(&events),
+        build_steps: Mutex::default(),
+        fail_shutdown: false,
     });
     let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
     let cancellation = CancellationToken::new();
@@ -962,6 +1043,8 @@ async fn multi_phase_static_partitions_fail_before_external_side_effects() {
             prepared: None,
             snapshot_read: SnapshotRead::Finish,
             events: Arc::clone(&events),
+            build_steps: Mutex::default(),
+            fail_shutdown: false,
         });
         let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
         let error = start_pipeline(
@@ -1011,6 +1094,243 @@ async fn startup_barrier_is_cancellable() {
         .await
         .expect_err("cancelled startup must stop waiting");
     assert!(error.to_string().contains("cancelled"));
+}
+
+fn startup_pipeline_plan(
+    events: &Arc<PhaseEvents>,
+    build_steps: BTreeMap<i64, VecDeque<SourceBuildStep>>,
+    fail_shutdown: bool,
+) -> PipelinePlan {
+    let topology = SourceTopology::StaticPartitions(build_steps.keys().copied().collect());
+    let source = Arc::new(PhaseSourceConnector {
+        phases: vec![phase_plan(SourcePhase::Snapshot, topology.clone(), true)],
+        prepared: None,
+        snapshot_read: SnapshotRead::Finish,
+        events: Arc::clone(events),
+        build_steps: Mutex::new(build_steps),
+        fail_shutdown,
+    });
+    let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(events)));
+    phase_pipeline_plan(source, sink, phase_discovery(topology))
+}
+
+#[tokio::test]
+async fn startup_preserves_fatal_source_build_and_joins_blocked_siblings() {
+    let events = Arc::new(PhaseEvents::default());
+    let plan = startup_pipeline_plan(
+        &events,
+        BTreeMap::from([
+            (
+                0,
+                VecDeque::from([SourceBuildStep::FailOnCancellation(
+                    DataPlaneFailure::fatal(anyhow::anyhow!("cancelled sibling build")).into(),
+                )]),
+            ),
+            (
+                1,
+                VecDeque::from([SourceBuildStep::FailAfterEvent(
+                    "build:Snapshot:0",
+                    anyhow::Error::new(DataPlaneFailure::fatal(anyhow::anyhow!(
+                        "invalid source configuration"
+                    )))
+                    .context("connector build context"),
+                )]),
+            ),
+        ]),
+        false,
+    );
+    let cancellation = CancellationToken::new();
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        start_pipeline(plan, 1, 0, cancellation.clone()),
+    )
+    .await
+    .expect("a later fatal partition must not wait for an earlier build")
+    .err()
+    .expect("fatal source construction must fail startup");
+
+    let failure = error
+        .downcast_ref::<DataPlaneFailure>()
+        .expect("startup caller must receive the original typed failure");
+    assert!(!failure.is_retryable());
+    assert!(format!("{error:#}").contains("invalid source configuration"));
+    assert!(format!("{error:#}").contains("connector build context"));
+    assert!(error
+        .chain()
+        .any(|cause| cause.to_string() == "connector build context"));
+    assert!(!format!("{error:#}").contains("cancelled sibling build"));
+    assert!(cancellation.is_cancelled());
+    assert!(events
+        .snapshot()
+        .iter()
+        .any(|event| event == "build_cancelled:Snapshot:0"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_retries_untyped_source_build_failure_until_ready() {
+    let events = Arc::new(PhaseEvents::default());
+    let plan = startup_pipeline_plan(
+        &events,
+        BTreeMap::from([(
+            0,
+            VecDeque::from([SourceBuildStep::Fail(anyhow::anyhow!(
+                "temporary connection failure"
+            ))]),
+        )]),
+        false,
+    );
+    let cancellation = CancellationToken::new();
+    let execution = tokio::time::timeout(
+        Duration::from_secs(5),
+        start_pipeline(plan, 1, 0, cancellation.clone()),
+    )
+    .await
+    .expect("transient build failure must retry without blocking startup forever")
+    .expect("an untyped build failure must not become fatal")
+    .expect("worker owns the snapshot partition");
+
+    assert!(!cancellation.is_cancelled());
+    assert_eq!(
+        events
+            .snapshot()
+            .iter()
+            .filter(|event| event.as_str() == "build:Snapshot:0")
+            .count(),
+        2
+    );
+    tokio::time::timeout(Duration::from_secs(2), execution.wait())
+        .await
+        .expect("retried snapshot must finish")
+        .expect("snapshot execution must succeed after startup retry");
+}
+
+#[tokio::test]
+async fn startup_cancellation_joins_builds_without_exposing_cleanup_fatal_errors() {
+    let events = Arc::new(PhaseEvents::default());
+    let plan = startup_pipeline_plan(
+        &events,
+        [0, 1]
+            .into_iter()
+            .map(|partition_id| {
+                (
+                    partition_id,
+                    VecDeque::from([SourceBuildStep::FailOnCancellation(
+                        DataPlaneFailure::fatal(anyhow::anyhow!("source build stopped")).into(),
+                    )]),
+                )
+            })
+            .collect(),
+        false,
+    );
+    let cancellation = CancellationToken::new();
+    let startup = tokio::spawn(start_pipeline(plan, 1, 0, cancellation.clone()));
+    events.wait_for("build:Snapshot:0").await;
+    events.wait_for("build:Snapshot:1").await;
+    cancellation.cancel();
+
+    let error = tokio::time::timeout(Duration::from_secs(2), startup)
+        .await
+        .expect("cancellation must join every in-flight source build")
+        .expect("startup task must not panic")
+        .err()
+        .expect("cancelled startup must not publish an execution");
+    assert!(error.to_string().contains("startup was cancelled"));
+    assert!(error.downcast_ref::<DataPlaneFailure>().is_none());
+    let completed = events.snapshot();
+    for partition_id in [0, 1] {
+        assert!(completed.contains(&format!("build_cancelled:Snapshot:{partition_id}")));
+    }
+    assert!(!completed.iter().any(|event| event == "complete:Snapshot"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_preserves_fatal_sink_build_when_source_shutdown_fails() {
+    let events = Arc::new(PhaseEvents::default());
+    let mut plan =
+        startup_pipeline_plan(&events, BTreeMap::from([(0, VecDeque::new())]), true);
+    let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
+    sink.build_failures.lock().unwrap().push_back(
+        anyhow::Error::new(DataPlaneFailure::fatal(anyhow::anyhow!(
+            "invalid sink configuration"
+        )))
+        .context("sink connector context"),
+    );
+    plan.sink_connector = sink;
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        start_pipeline(plan, 1, 0, CancellationToken::new()),
+    )
+    .await
+    .expect("fatal sink construction must finish startup cleanup")
+    .err()
+    .expect("fatal sink construction must fail startup");
+    let failure = error
+        .downcast_ref::<DataPlaneFailure>()
+        .expect("startup caller must receive the typed sink failure");
+    assert!(!failure.is_retryable());
+    let chain = format!("{error:#}");
+    assert!(chain.contains("invalid sink configuration"));
+    assert!(chain.contains("sink connector context"));
+    assert!(error
+        .chain()
+        .any(|cause| cause.to_string() == "sink connector context"));
+    assert!(chain.contains("sink creation failed"));
+    assert!(!chain.contains("injected source shutdown failure"));
+    let completed = events.snapshot();
+    assert!(completed.contains(&"shutdown:Snapshot:0".to_owned()));
+    assert!(completed.contains(&"shutdown_cancelled:Snapshot:0".to_owned()));
+    assert_eq!(
+        completed
+            .iter()
+            .filter(|event| event.as_str() == "build_sink:0")
+            .count(),
+        1
+    );
+    assert!(!completed.iter().any(|event| event.starts_with("finish:")));
+    assert!(!completed.iter().any(|event| event == "complete:Snapshot"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_retries_untyped_sink_build_failure_after_source_shutdown() {
+    let events = Arc::new(PhaseEvents::default());
+    // Even a fatal cleanup failure must not replace the retryable sink error.
+    let mut plan =
+        startup_pipeline_plan(&events, BTreeMap::from([(0, VecDeque::new())]), true);
+    let sink = Arc::new(PhaseSinkConnector::new(Arc::clone(&events)));
+    sink.build_failures
+        .lock()
+        .unwrap()
+        .push_back(anyhow::anyhow!("temporary sink connection failure"));
+    plan.sink_connector = sink;
+
+    let cancellation = CancellationToken::new();
+    let execution = tokio::time::timeout(
+        Duration::from_secs(5),
+        start_pipeline(plan, 1, 0, cancellation.clone()),
+    )
+    .await
+    .expect("transient sink construction must retry until startup is ready")
+    .expect("an untyped sink build failure must remain retryable")
+    .expect("worker owns the snapshot partition");
+    assert!(!cancellation.is_cancelled());
+    let completed = events.snapshot();
+    let shutdown = completed
+        .iter()
+        .position(|event| event == "shutdown_cancelled:Snapshot:0")
+        .expect("failed attempt must cancel and await source shutdown");
+    let retry = completed
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.as_str() == "build:Snapshot:0")
+        .nth(1)
+        .map(|(index, _)| index)
+        .expect("source construction must retry with the sink");
+    assert!(shutdown < retry);
+    tokio::time::timeout(Duration::from_secs(2), execution.wait())
+        .await
+        .expect("retried snapshot must finish")
+        .expect("snapshot execution must succeed after sink startup retry");
 }
 
 #[test]
